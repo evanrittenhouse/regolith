@@ -1,4 +1,6 @@
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -9,14 +11,16 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::UnixStream;
 
+use crate::control::{ControlHandler, VmControlServer};
 use crate::error::Error;
 use crate::pmem::SharedPmem;
+use crate::vsock::VsockDevice;
 
-/// Async client that attaches a shared read-only `virtio-pmem` device to a Firecracker microVM over its API socket.
+/// Async client that configures shared `virtio-pmem` and control-plane `virtio-vsock` devices
+/// on a Firecracker microVM over its API socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirecrackerClient {
     firecracker_socket: PathBuf,
-    pmem: SharedPmem,
 }
 
 #[derive(Deserialize)]
@@ -25,38 +29,67 @@ struct FaultResponse {
 }
 
 impl FirecrackerClient {
-    /// Creates a client targeting `firecracker_socket` for attaching `shared_pmem`.
-    pub fn try_new(
-        firecracker_socket: impl Into<PathBuf>,
-        shared_pmem: SharedPmem,
-    ) -> Result<Self, Error> {
-        shared_pmem.validate()?;
-
-        Ok(Self {
+    /// Creates a client targeting `firecracker_socket`.
+    pub fn new(firecracker_socket: impl Into<PathBuf>) -> Self {
+        Self {
             firecracker_socket: firecracker_socket.into(),
-            pmem: shared_pmem,
-        })
+        }
     }
 
     pub fn firecracker_socket(&self) -> &Path {
         &self.firecracker_socket
     }
 
-    pub fn pmem(&self) -> &SharedPmem {
-        &self.pmem
+    /// Sends `PUT /pmem/{id}` to the Firecracker API socket with `pmem` as JSON.
+    pub async fn mount_pmem(&self, pmem: &SharedPmem) -> Result<(), Error> {
+        pmem.validate()?;
+        let body = serde_json::to_vec(pmem)?;
+        self.put_json(&format!("/pmem/{}", pmem.id()), body).await
     }
 
-    /// Sends `PUT /pmem/{id}` to the Firecracker API socket with `self.pmem` as JSON.
-    pub async fn mount_pmem(&self) -> Result<(), Error> {
-        let body = serde_json::to_vec(&self.pmem)?;
+    /// Sends `PUT /vsock` to the Firecracker API socket with `vsock` as JSON.
+    pub async fn attach_vsock(&self, vsock: &VsockDevice) -> Result<(), Error> {
+        vsock.validate()?;
+        let body = serde_json::to_vec(vsock)?;
+        self.put_json("/vsock", body).await
+    }
 
+    /// Binds the host-side control-plane listener at `{vsock.uds_path}_{port}` and attaches
+    /// `vsock` to the microVM via `PUT /vsock`.
+    ///
+    /// If `PUT /vsock` fails, the bound listener socket file is removed before returning the error.
+    pub async fn attach_control_plane<H: ControlHandler>(
+        &self,
+        vm_id: impl Into<String>,
+        vsock: &VsockDevice,
+        port: u32,
+        handler: Arc<H>,
+    ) -> Result<VmControlServer<H>, Error> {
+        vsock.validate()?;
+        if port == 0 {
+            return Err(Error::InvalidControlPort(port));
+        }
+
+        let control_socket = vsock.host_socket_path(port);
+        let server = VmControlServer::bind(vm_id, &control_socket, handler)?;
+
+        if let Err(err) = self.attach_vsock(vsock).await {
+            drop(server);
+            let _ = fs::remove_file(&control_socket);
+            return Err(err);
+        }
+
+        Ok(server)
+    }
+
+    async fn put_json(&self, uri: &str, body: Vec<u8>) -> Result<(), Error> {
         let stream = UnixStream::connect(&self.firecracker_socket).await?;
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await?;
         let conn_task = tokio::spawn(conn);
 
         let request = Request::builder()
             .method(Method::PUT)
-            .uri(format!("/pmem/{}", self.pmem.id()))
+            .uri(uri)
             .header(HOST, "localhost")
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
@@ -88,8 +121,6 @@ impl FirecrackerClient {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use hyper::Response;
@@ -101,6 +132,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::control::{ControlClient, ControlResponse, LinearSegment, SliceLease};
 
     struct TempSocket {
         path: PathBuf,
@@ -189,15 +221,36 @@ mod tests {
         (rx, handle)
     }
 
+    struct StaticHandler;
+
+    impl ControlHandler for StaticHandler {
+        async fn acquire_slice(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
+            ControlResponse::Acquired(SliceLease {
+                lease_id: format!("{vm_id}-1"),
+                chain_id: chain_id.to_owned(),
+                size_bytes: 2 * 1024 * 1024,
+                segments: vec![LinearSegment {
+                    logical_start_sector: 0,
+                    sector_count: 4096,
+                    physical_start_sector: 0,
+                }],
+            })
+        }
+
+        async fn release_slice(&self, _vm_id: &str, _lease_id: &str) -> ControlResponse {
+            ControlResponse::Released
+        }
+    }
+
     #[tokio::test]
     async fn mount_pmem_puts_shared_pmem_to_firecracker_api() {
         let sock = TempSocket::new("ok");
         let (rx, server) = spawn_mock_firecracker(&sock.path, StatusCode::NO_CONTENT, "");
 
         let pmem = SharedPmem::new("pmem-pool", "/var/cache/erofs/pool.img");
-        let client = FirecrackerClient::try_new(&sock.path, pmem).unwrap();
+        let client = FirecrackerClient::new(&sock.path);
 
-        client.mount_pmem().await.unwrap();
+        client.mount_pmem(&pmem).await.unwrap();
         server.await.unwrap();
 
         let captured = rx.await.unwrap();
@@ -225,9 +278,9 @@ mod tests {
         );
 
         let pmem = SharedPmem::new("pmem0", "/nonexistent.img");
-        let client = FirecrackerClient::try_new(&sock.path, pmem).unwrap();
+        let client = FirecrackerClient::new(&sock.path);
 
-        let err = client.mount_pmem().await.unwrap_err();
+        let err = client.mount_pmem(&pmem).await.unwrap_err();
         match err {
             Error::Api { status, message } => {
                 assert_eq!(status, 400);
@@ -246,10 +299,10 @@ mod tests {
         let (rx_b, server_b) = spawn_mock_firecracker(&sock_b.path, StatusCode::NO_CONTENT, "");
 
         let shared = SharedPmem::new("erofs-pool", "/var/cache/erofs/pool.img");
-        let client_a = FirecrackerClient::try_new(&sock_a.path, shared.clone()).unwrap();
-        let client_b = FirecrackerClient::try_new(&sock_b.path, shared).unwrap();
+        let client_a = FirecrackerClient::new(&sock_a.path);
+        let client_b = FirecrackerClient::new(&sock_b.path);
 
-        tokio::try_join!(client_a.mount_pmem(), client_b.mount_pmem()).unwrap();
+        tokio::try_join!(client_a.mount_pmem(&shared), client_b.mount_pmem(&shared)).unwrap();
         server_a.await.unwrap();
         server_b.await.unwrap();
 
@@ -266,9 +319,77 @@ mod tests {
     async fn mount_pmem_errors_when_socket_is_missing() {
         let sock = TempSocket::new("missing");
         let pmem = SharedPmem::new("pmem0", "/var/cache/erofs/pool.img");
-        let client = FirecrackerClient::try_new(&sock.path, pmem).unwrap();
+        let client = FirecrackerClient::new(&sock.path);
 
-        let err = client.mount_pmem().await.unwrap_err();
+        let err = client.mount_pmem(&pmem).await.unwrap_err();
         assert!(matches!(err, Error::Io(_)));
+    }
+
+    #[tokio::test]
+    async fn attach_control_plane_binds_vsock_port_and_puts_vsock() {
+        let fc_sock = TempSocket::new("fc-vsock");
+        let vsock_base = TempSocket::new("vm-vsock");
+        let control_sock = TempSocket {
+            path: vsock_base.path.with_extension("sock_9000"),
+        };
+        let (rx, fc_server) = spawn_mock_firecracker(&fc_sock.path, StatusCode::NO_CONTENT, "");
+
+        let vsock = VsockDevice::new(&vsock_base.path);
+        assert_eq!(vsock.host_socket_path(9000), control_sock.path);
+
+        let client = FirecrackerClient::new(&fc_sock.path);
+        let ctrl_server = client
+            .attach_control_plane("vm-1", &vsock, 9000, Arc::new(StaticHandler))
+            .await
+            .unwrap();
+        fc_server.await.unwrap();
+
+        let captured = rx.await.unwrap();
+        assert_eq!(captured.method, Method::PUT);
+        assert_eq!(captured.uri, "/vsock");
+        assert_eq!(
+            captured.body,
+            serde_json::json!({
+                "guest_cid": 3,
+                "uds_path": vsock_base.path.to_str().unwrap(),
+            })
+        );
+
+        let ctrl_task = tokio::spawn(async move { ctrl_server.accept_one().await.unwrap() });
+        let mut guest = ControlClient::connect(&control_sock.path).await.unwrap();
+        let resp = guest.acquire_slice("sha256:base").await.unwrap();
+        match resp {
+            ControlResponse::Acquired(lease) => {
+                assert_eq!(lease.lease_id, "vm-1-1");
+                assert_eq!(lease.chain_id, "sha256:base");
+            }
+            other => panic!("expected Acquired, got {other:?}"),
+        }
+        drop(guest);
+        ctrl_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_control_plane_cleans_up_socket_if_firecracker_rejects_vsock() {
+        let fc_sock = TempSocket::new("fc-vsock-fail");
+        let vsock_base = TempSocket::new("vm-vsock-fail");
+        let (_rx, fc_server) = spawn_mock_firecracker(
+            &fc_sock.path,
+            StatusCode::BAD_REQUEST,
+            r#"{"fault_message":"vsock already configured"}"#,
+        );
+
+        let vsock = VsockDevice::new(&vsock_base.path);
+        let expected_ctrl_sock = vsock.host_socket_path(9000);
+        let client = FirecrackerClient::new(&fc_sock.path);
+
+        let err = client
+            .attach_control_plane("vm-1", &vsock, 9000, Arc::new(StaticHandler))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Api { status: 400, .. }));
+        assert!(!expected_ctrl_sock.exists());
+        fc_server.await.unwrap();
     }
 }

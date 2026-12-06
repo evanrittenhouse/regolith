@@ -3,19 +3,31 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Errors returned by Firecracker `pmem` configuration operations.
+/// Errors returned by Firecracker device configuration and control-plane operations.
 #[derive(Debug, Error)]
 pub enum Error {
     /// The `pmem` identifier is empty or contains characters invalid in a Firecracker path segment.
     #[error("invalid Firecracker pmem id: {0:?}")]
     InvalidPmemId(String),
 
+    /// The vsock guest CID is reserved (must be `>= 3`).
+    #[error("invalid Firecracker vsock guest_cid {0}: must be >= 3")]
+    InvalidGuestCid(u32),
+
+    /// The optional `vsock_id` is empty.
+    #[error("invalid Firecracker vsock_id: {0:?}")]
+    InvalidVsockId(String),
+
+    /// The control-plane vsock port is invalid (must be `> 0`).
+    #[error("invalid control-plane vsock port: {0}")]
+    InvalidControlPort(u32),
+
     /// The host path is empty or contains non-UTF-8 bytes.
-    #[error("invalid host pmem path: {}", .0.display())]
+    #[error("invalid host device path: {}", .0.display())]
     InvalidPath(PathBuf),
 
-    /// Failed to serialize the `pmem` payload to JSON.
-    #[error("failed to serialize Firecracker pmem payload: {0}")]
+    /// Failed to serialize a Firecracker or control-plane payload to JSON.
+    #[error("failed to serialize JSON payload: {0}")]
     Serialize(#[from] serde_json::Error),
 
     /// Failed to construct the HTTP request.
@@ -33,4 +45,16 @@ pub enum Error {
     /// The Firecracker API rejected the request with a non-2xx HTTP status.
     #[error("Firecracker API returned HTTP {status}: {message}")]
     Api { status: u16, message: String },
+
+    /// A control-plane slice lease or `dm-linear` segment failed validation.
+    #[error("invalid slice lease: {0}")]
+    InvalidLease(String),
+
+    /// A control-plane frame exceeded the maximum allowed size.
+    #[error("control frame exceeded maximum size of {max_bytes} bytes")]
+    FrameTooLarge { max_bytes: usize },
+
+    /// The control-plane peer closed the connection before sending a complete response.
+    #[error("control peer closed connection unexpectedly")]
+    UnexpectedEof,
 }

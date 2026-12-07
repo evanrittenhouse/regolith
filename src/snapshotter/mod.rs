@@ -221,29 +221,15 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::chain_cache::daemon::{ControlHandler, VmControlServer};
+    use crate::chain_cache::ChainFetcher;
+    use crate::chain_cache::daemon::{HostDaemon, VmControlServer};
     use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
 
-    struct PoolHandler(Arc<PmemPool>);
+    struct NoopFetcher;
 
-    impl ControlHandler for PoolHandler {
-        async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
-            match request {
-                ControlRequest::AcquireChainLease { chain_id } => {
-                    match self.0.acquire_lease(vm_id, &chain_id) {
-                        Some(lease) => ControlResponse::Acquired(lease),
-                        None => ControlResponse::NotFound { chain_id },
-                    }
-                }
-                ControlRequest::ReleaseChainLease { lease_id } => {
-                    match self.0.release_lease(vm_id, &lease_id) {
-                        Ok(()) => ControlResponse::Released,
-                        Err(err) => ControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-            }
+    impl ChainFetcher for NoopFetcher {
+        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+            Ok(None)
         }
     }
 
@@ -283,8 +269,8 @@ mod tests {
         pool.insert_chain_from_reader("sha256:base", &mut Cursor::new(&data), 4096)
             .unwrap();
 
-        let server =
-            VmControlServer::bind("vm-1", &sock_file.path, Arc::new(PoolHandler(pool))).unwrap();
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+        let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
@@ -313,8 +299,8 @@ mod tests {
         let root_dir = TempPath::new("ovl-root");
 
         let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
-        let server =
-            VmControlServer::bind("vm-1", &sock_file.path, Arc::new(PoolHandler(pool))).unwrap();
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+        let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)

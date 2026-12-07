@@ -11,9 +11,10 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::UnixStream;
 
-use crate::chain_cache::daemon::{ControlHandler, VmControlServer};
-use crate::error::Error;
+use crate::chain_cache::ChainFetcher;
+use crate::chain_cache::daemon::{HostDaemon, VmControlServer};
 use crate::chain_cache::pmem::SharedPmem;
+use crate::error::Error;
 use crate::vsock::VsockDevice;
 
 /// Async client that configures shared `virtio-pmem` and control-plane `virtio-vsock` devices
@@ -57,20 +58,20 @@ impl FirecrackerClient {
     /// `vsock` to the microVM via `PUT /vsock`.
     ///
     /// If `PUT /vsock` fails, the bound listener socket file is removed before returning the error.
-    pub async fn attach_control_plane<H: ControlHandler>(
+    pub async fn attach_control_plane<F: ChainFetcher>(
         &self,
         vm_id: impl Into<String>,
         vsock: &VsockDevice,
         port: u32,
-        handler: Arc<H>,
-    ) -> Result<VmControlServer<H>, Error> {
+        daemon: Arc<HostDaemon<F>>,
+    ) -> Result<VmControlServer<F>, Error> {
         vsock.validate()?;
         if port == 0 {
             return Err(Error::InvalidControlPort(port));
         }
 
         let control_socket = vsock.host_socket_path(port);
-        let server = VmControlServer::bind(vm_id, &control_socket, handler)?;
+        let server = VmControlServer::bind(vm_id, &control_socket, daemon)?;
 
         if let Err(err) = self.attach_vsock(vsock).await {
             drop(server);
@@ -131,9 +132,10 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::snapshotter::proto::{
-        ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment,
-    };
+    use std::io::Cursor;
+
+    use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
+    use crate::snapshotter::proto::{ControlPlaneClient, ControlRequest, ControlResponse};
 
     struct TempSocket {
         path: PathBuf,
@@ -222,25 +224,11 @@ mod tests {
         (rx, handle)
     }
 
-    struct StaticHandler;
+    struct NoopFetcher;
 
-    impl ControlHandler for StaticHandler {
-        async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
-            match request {
-                ControlRequest::AcquireChainLease { chain_id } => {
-                    ControlResponse::Acquired(ChainLease {
-                        lease_id: format!("{vm_id}-1"),
-                        chain_id,
-                        size_bytes: 2 * 1024 * 1024,
-                        segments: vec![LinearSegment {
-                            logical_start_sector: 0,
-                            sector_count: 4096,
-                            physical_start_sector: 0,
-                        }],
-                    })
-                }
-                ControlRequest::ReleaseChainLease { .. } => ControlResponse::Released,
-            }
+    impl ChainFetcher for NoopFetcher {
+        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+            Ok(None)
         }
     }
 
@@ -339,9 +327,16 @@ mod tests {
         let vsock = VsockDevice::new(&vsock_base.path);
         assert_eq!(vsock.host_socket_path(9000), control_sock.path);
 
+        let pool_file = TempSocket::new("fc-pool");
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
+        let data = vec![0x77u8; SLAB_SIZE_BYTES as usize];
+        pool.insert_chain_from_reader("sha256:base", &mut Cursor::new(&data), SLAB_SIZE_BYTES)
+            .unwrap();
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+
         let client = FirecrackerClient::new(&fc_sock.path);
         let ctrl_server = client
-            .attach_control_plane("vm-1", &vsock, 9000, Arc::new(StaticHandler))
+            .attach_control_plane("vm-1", &vsock, 9000, daemon)
             .await
             .unwrap();
         fc_server.await.unwrap();
@@ -390,10 +385,13 @@ mod tests {
 
         let vsock = VsockDevice::new(&vsock_base.path);
         let expected_ctrl_sock = vsock.host_socket_path(9000);
+        let pool_file = TempSocket::new("fc-pool-fail");
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let client = FirecrackerClient::new(&fc_sock.path);
 
         let err = client
-            .attach_control_plane("vm-1", &vsock, 9000, Arc::new(StaticHandler))
+            .attach_control_plane("vm-1", &vsock, 9000, daemon)
             .await
             .err()
             .unwrap();

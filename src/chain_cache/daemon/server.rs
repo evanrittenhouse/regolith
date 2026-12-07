@@ -1,68 +1,61 @@
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
 use tokio::net::{UnixListener, UnixStream};
 
+use super::HostDaemon;
+use crate::chain_cache::ChainFetcher;
 use crate::error::Error;
 use crate::snapshotter::proto::{
     ControlRequest, ControlResponse, ControlTransport, read_line_frame, write_all,
 };
 
-/// `vm_id` is supplied by the host listener bound to that microVM's vsock socket, so guests
-/// cannot spoof another microVM's identity.
-pub trait ControlHandler: Send + Sync + 'static {
-    fn handle(
-        &self,
-        vm_id: &str,
-        request: ControlRequest,
-    ) -> impl Future<Output = ControlResponse> + Send;
-}
-
-pub struct VmControlServer<H> {
+/// Socket wrapper around the core daemon. Each VM has its own host-side UDS, so the struct must be
+/// per-VM.
+pub struct VmControlServer<F> {
     vm_id: Arc<str>,
     listener: UnixListener,
-    handler: Arc<H>,
+    daemon: Arc<HostDaemon<F>>,
 }
 
-impl<H: ControlHandler> VmControlServer<H> {
+impl<F: ChainFetcher> VmControlServer<F> {
     pub fn bind(
         vm_id: impl Into<String>,
         socket_path: impl AsRef<Path>,
-        handler: Arc<H>,
+        daemon: Arc<HostDaemon<F>>,
     ) -> Result<Self, Error> {
         let listener = UnixListener::bind(socket_path)?;
 
         Ok(Self {
             vm_id: Arc::from(vm_id.into()),
             listener,
-            handler,
+            daemon,
         })
     }
 
     pub async fn accept_one(&self) -> Result<(), Error> {
         let (stream, _) = self.listener.accept().await?;
 
-        serve_connection(stream, Arc::clone(&self.vm_id), Arc::clone(&self.handler)).await
+        serve_connection(stream, Arc::clone(&self.vm_id), Arc::clone(&self.daemon)).await
     }
 
     pub async fn run(&self) -> Result<(), Error> {
         loop {
             let (stream, _) = self.listener.accept().await?;
             let vm_id = Arc::clone(&self.vm_id);
-            let handler = Arc::clone(&self.handler);
+            let daemon = Arc::clone(&self.daemon);
 
             tokio::spawn(async move {
-                let _ = serve_connection(stream, vm_id, handler).await;
+                let _ = serve_connection(stream, vm_id, daemon).await;
             });
         }
     }
 }
 
-async fn serve_connection<H: ControlHandler>(
+async fn serve_connection<F: ChainFetcher>(
     stream: UnixStream,
     vm_id: Arc<str>,
-    handler: Arc<H>,
+    daemon: Arc<HostDaemon<F>>,
 ) -> Result<(), Error> {
     let transport = ControlTransport::Unix(stream);
     let mut read_buf = Vec::new();
@@ -82,7 +75,7 @@ async fn serve_connection<H: ControlHandler>(
             }
 
             Ok(request) => {
-                let resp = handler.handle(&vm_id, request).await;
+                let resp = daemon.handle(&vm_id, request).await;
                 if let ControlResponse::Acquired(ref lease) = resp
                     && let Err(err) = lease.validate()
                 {
@@ -109,27 +102,27 @@ async fn serve_connection<H: ControlHandler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs;
+    use std::io::Cursor;
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::snapshotter::proto::{ChainLease, ControlPlaneClient, LinearSegment};
+    use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
+    use crate::snapshotter::proto::{ControlPlaneClient, LinearSegment};
 
-    struct TempSocket {
+    struct TempPath {
         path: PathBuf,
     }
 
-    impl TempSocket {
+    impl TempPath {
         fn new(label: &str) -> Self {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let path = PathBuf::from(format!(
-                "/tmp/els-ctrl-{label}-{}-{nanos}.sock",
+                "/tmp/els-ctrl-{label}-{}-{nanos}",
                 std::process::id()
             ));
             let _ = fs::remove_file(&path);
@@ -138,80 +131,36 @@ mod tests {
         }
     }
 
-    impl Drop for TempSocket {
+    impl Drop for TempPath {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
         }
     }
 
-    struct MockHandler {
-        chains: HashMap<String, (u64, Vec<LinearSegment>)>,
-        leases: Mutex<Vec<(String, String)>>,
-    }
+    struct NoopFetcher;
 
-    impl ControlHandler for MockHandler {
-        async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
-            match request {
-                ControlRequest::AcquireChainLease { chain_id } => {
-                    let Some((size_bytes, segments)) = self.chains.get(&chain_id) else {
-                        return ControlResponse::NotFound { chain_id };
-                    };
-
-                    let mut leases = self.leases.lock().unwrap();
-                    let lease_id = format!("{vm_id}-lease-{}", leases.len() + 1);
-                    leases.push((vm_id.to_owned(), lease_id.clone()));
-
-                    ControlResponse::Acquired(ChainLease {
-                        lease_id,
-                        chain_id,
-                        size_bytes: *size_bytes,
-                        segments: segments.clone(),
-                    })
-                }
-
-                ControlRequest::ReleaseChainLease { lease_id } => {
-                    let mut leases = self.leases.lock().unwrap();
-                    let before = leases.len();
-                    leases.retain(|(v, l)| !(v == vm_id && l == &lease_id));
-
-                    if leases.len() == before {
-                        ControlResponse::Error {
-                            message: format!("unknown lease {lease_id}"),
-                        }
-                    } else {
-                        ControlResponse::Released
-                    }
-                }
-            }
+    impl ChainFetcher for NoopFetcher {
+        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+            Ok(None)
         }
     }
 
     #[tokio::test]
     async fn acquire_and_release_chain_round_trip() {
-        let sock = TempSocket::new("roundtrip");
-        let segments = vec![
-            LinearSegment {
-                logical_start_sector: 0,
-                sector_count: 4096,
-                physical_start_sector: 8192,
-            },
-            LinearSegment {
-                logical_start_sector: 4096,
-                sector_count: 4096,
-                physical_start_sector: 24576,
-            },
-        ];
-        let mut chains = HashMap::new();
-        chains.insert(
-            "sha256:base-layer".to_owned(),
-            (4 * 1024 * 1024, segments.clone()),
-        );
+        let pool_file = TempPath::new("pool.img");
+        let sock = TempPath::new("roundtrip.sock");
 
-        let handler = Arc::new(MockHandler {
-            chains,
-            leases: Mutex::new(Vec::new()),
-        });
-        let server = VmControlServer::bind("vm-42", &sock.path, Arc::clone(&handler)).unwrap();
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 4 * SLAB_SIZE_BYTES).unwrap());
+        let data = vec![0x33u8; (2 * SLAB_SIZE_BYTES) as usize];
+        pool.insert_chain_from_reader(
+            "sha256:base-layer",
+            &mut Cursor::new(&data),
+            2 * SLAB_SIZE_BYTES,
+        )
+        .unwrap();
+
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+        let server = VmControlServer::bind("vm-42", &sock.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
 
         let mut client = ControlPlaneClient::connect(&sock.path).await.unwrap();
@@ -239,10 +188,16 @@ mod tests {
             ControlResponse::Acquired(lease) => lease,
             other => panic!("expected Acquired, got {other:?}"),
         };
-        assert_eq!(lease.lease_id, "vm-42-lease-1");
+        assert_eq!(lease.lease_id, "vm-42-1");
         assert_eq!(lease.chain_id, "sha256:base-layer");
-        assert_eq!(lease.segments, segments);
-        assert_eq!(handler.leases.lock().unwrap().len(), 1);
+        assert_eq!(
+            lease.segments,
+            vec![LinearSegment {
+                logical_start_sector: 0,
+                sector_count: 8192,
+                physical_start_sector: 0,
+            }]
+        );
 
         let released = client
             .send(&ControlRequest::ReleaseChainLease {
@@ -251,7 +206,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(released, ControlResponse::Released);
-        assert!(handler.leases.lock().unwrap().is_empty());
 
         drop(client);
         server_task.await.unwrap();

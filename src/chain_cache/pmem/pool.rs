@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::SharedPmem;
+use crate::error::Error;
 use crate::snapshotter::proto::{
     ChainLease, DAX_ALIGN_BYTES, DAX_ALIGN_SECTORS, LinearSegment, SECTOR_SIZE,
 };
-use crate::error::Error;
 
 /// Firecracker `virtio-pmem` backing file size alignment (2 MiB).
 pub const PMEM_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
@@ -73,6 +73,7 @@ impl PoolState {
             return Err(Error::InvalidChain(format!("unknown chain {chain_id:?}")));
         };
         chain.evict_on_release = true;
+
         Ok(self.try_evict_chain(chain_id))
     }
 }

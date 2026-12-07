@@ -227,7 +227,7 @@ mod tests {
     impl ControlHandler for StaticHandler {
         async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
             match request {
-                ControlRequest::AcquireChain { chain_id } => {
+                ControlRequest::AcquireChainLease { chain_id } => {
                     ControlResponse::Acquired(ChainLease {
                         lease_id: format!("{vm_id}-1"),
                         chain_id,
@@ -239,7 +239,7 @@ mod tests {
                         }],
                     })
                 }
-                ControlRequest::ReleaseChain { .. } => ControlResponse::Released,
+                ControlRequest::ReleaseChainLease { .. } => ControlResponse::Released,
             }
         }
     }
@@ -358,9 +358,11 @@ mod tests {
         );
 
         let ctrl_task = tokio::spawn(async move { ctrl_server.accept_one().await.unwrap() });
-        let mut guest = ControlPlaneClient::connect(&control_sock.path).await.unwrap();
+        let mut guest = ControlPlaneClient::connect(&control_sock.path)
+            .await
+            .unwrap();
         let resp = guest
-            .send(&ControlRequest::AcquireChain {
+            .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:base".into(),
             })
             .await

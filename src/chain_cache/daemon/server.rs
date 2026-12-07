@@ -69,13 +69,13 @@ async fn serve_connection<H: ControlHandler>(
 
     while let Some(line) = read_line_frame(&transport, &mut read_buf).await? {
         let response = match serde_json::from_slice::<ControlRequest>(&line) {
-            Ok(ControlRequest::AcquireChain { ref chain_id }) if chain_id.is_empty() => {
+            Ok(ControlRequest::AcquireChainLease { ref chain_id }) if chain_id.is_empty() => {
                 ControlResponse::Error {
                     message: "chain_id must not be empty".into(),
                 }
             }
 
-            Ok(ControlRequest::ReleaseChain { ref lease_id }) if lease_id.is_empty() => {
+            Ok(ControlRequest::ReleaseChainLease { ref lease_id }) if lease_id.is_empty() => {
                 ControlResponse::Error {
                     message: "lease_id must not be empty".into(),
                 }
@@ -152,7 +152,7 @@ mod tests {
     impl ControlHandler for MockHandler {
         async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
             match request {
-                ControlRequest::AcquireChain { chain_id } => {
+                ControlRequest::AcquireChainLease { chain_id } => {
                     let Some((size_bytes, segments)) = self.chains.get(&chain_id) else {
                         return ControlResponse::NotFound { chain_id };
                     };
@@ -169,7 +169,7 @@ mod tests {
                     })
                 }
 
-                ControlRequest::ReleaseChain { lease_id } => {
+                ControlRequest::ReleaseChainLease { lease_id } => {
                     let mut leases = self.leases.lock().unwrap();
                     let before = leases.len();
                     leases.retain(|(v, l)| !(v == vm_id && l == &lease_id));
@@ -217,7 +217,7 @@ mod tests {
         let mut client = ControlPlaneClient::connect(&sock.path).await.unwrap();
 
         let miss = client
-            .send(&ControlRequest::AcquireChain {
+            .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:missing".into(),
             })
             .await
@@ -230,7 +230,7 @@ mod tests {
         );
 
         let acquired = client
-            .send(&ControlRequest::AcquireChain {
+            .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:base-layer".into(),
             })
             .await
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(handler.leases.lock().unwrap().len(), 1);
 
         let released = client
-            .send(&ControlRequest::ReleaseChain {
+            .send(&ControlRequest::ReleaseChainLease {
                 lease_id: lease.lease_id,
             })
             .await

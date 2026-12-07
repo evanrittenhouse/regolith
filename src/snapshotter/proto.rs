@@ -137,9 +137,9 @@ impl ChainLease {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     /// Requests a read-only `pmem` lease and `dm-linear` table for `chain_id`.
-    AcquireChain { chain_id: String },
+    AcquireChainLease { chain_id: String },
     /// Releases a previously acquired lease so the host can reclaim its slabs once unreferenced.
-    ReleaseChain { lease_id: String },
+    ReleaseChainLease { lease_id: String },
 }
 
 /// Host-to-guest control-plane response sent over Firecracker vsock.

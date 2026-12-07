@@ -80,7 +80,7 @@ impl ErofsSnapshotter {
             .client
             .lock()
             .await
-            .send(&ControlRequest::AcquireChain {
+            .send(&ControlRequest::AcquireChainLease {
                 chain_id: chain_id.to_owned(),
             })
             .await?;
@@ -152,7 +152,9 @@ impl Snapshotter for ErofsSnapshotter {
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .or_else(|| (!parent.is_empty()).then_some(parent.as_str()))
-            .ok_or_else(|| tonic::Status::invalid_argument("missing chain_id in labels or parent"))?;
+            .ok_or_else(|| {
+                tonic::Status::invalid_argument("missing chain_id in labels or parent")
+            })?;
 
         let lease = self
             .request_chain(chain_id)
@@ -227,13 +229,13 @@ mod tests {
     impl ControlHandler for PoolHandler {
         async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
             match request {
-                ControlRequest::AcquireChain { chain_id } => {
+                ControlRequest::AcquireChainLease { chain_id } => {
                     match self.0.acquire_lease(vm_id, &chain_id) {
                         Some(lease) => ControlResponse::Acquired(lease),
                         None => ControlResponse::NotFound { chain_id },
                     }
                 }
-                ControlRequest::ReleaseChain { lease_id } => {
+                ControlRequest::ReleaseChainLease { lease_id } => {
                     match self.0.release_lease(vm_id, &lease_id) {
                         Ok(()) => ControlResponse::Released,
                         Err(err) => ControlResponse::Error {

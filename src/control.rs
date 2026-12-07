@@ -70,16 +70,16 @@ impl LinearSegment {
     }
 }
 
-/// Host-issued lease granting a microVM read-only access to a `ChainID` slice in the `pmem` pool.
+/// Host-issued lease granting a microVM read-only access to a `ChainID` in the `pmem` pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SliceLease {
+pub struct ChainLease {
     pub lease_id: String,
     pub chain_id: String,
     pub size_bytes: u64,
     pub segments: Vec<LinearSegment>,
 }
 
-impl SliceLease {
+impl ChainLease {
     /// Validates lease metadata, segment DAX alignment, logical contiguity, and backing capacity.
     pub fn validate(&self) -> Result<(), Error> {
         if self.lease_id.is_empty() {
@@ -137,9 +137,9 @@ impl SliceLease {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     /// Requests a read-only `pmem` lease and `dm-linear` table for `chain_id`.
-    AcquireSlice { chain_id: String },
+    AcquireChain { chain_id: String },
     /// Releases a previously acquired lease so the host can reclaim its slabs once unreferenced.
-    ReleaseSlice { lease_id: String },
+    ReleaseChain { lease_id: String },
 }
 
 /// Host-to-guest control-plane response sent over Firecracker vsock.
@@ -147,7 +147,7 @@ pub enum ControlRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ControlResponse {
     /// Lease granted; guest can construct the `dm-linear` device and mount EROFS with DAX.
-    Acquired(SliceLease),
+    Acquired(ChainLease),
     /// Lease released.
     Released,
     /// The requested `chain_id` is not available in the host `pmem` pool.
@@ -169,13 +169,13 @@ pub fn vsock_host_socket_path(vsock_uds: impl AsRef<Path>, port: u32) -> PathBuf
 /// `vm_id` is supplied by the host listener bound to that microVM's vsock socket, so guests
 /// cannot spoof another microVM's identity.
 pub trait ControlHandler: Send + Sync + 'static {
-    fn acquire_slice(
+    fn acquire_chain(
         &self,
         vm_id: &str,
         chain_id: &str,
     ) -> impl Future<Output = ControlResponse> + Send;
 
-    fn release_slice(
+    fn release_chain(
         &self,
         vm_id: &str,
         lease_id: &str,
@@ -232,20 +232,20 @@ async fn serve_connection<H: ControlHandler>(
     let mut read_buf = Vec::new();
     while let Some(line) = read_line_frame(&transport, &mut read_buf).await? {
         let response = match serde_json::from_slice::<ControlRequest>(&line) {
-            Ok(ControlRequest::AcquireSlice { chain_id }) if chain_id.is_empty() => {
+            Ok(ControlRequest::AcquireChain { chain_id }) if chain_id.is_empty() => {
                 ControlResponse::Error {
                     message: "chain_id must not be empty".into(),
                 }
             }
 
-            Ok(ControlRequest::ReleaseSlice { lease_id }) if lease_id.is_empty() => {
+            Ok(ControlRequest::ReleaseChain { lease_id }) if lease_id.is_empty() => {
                 ControlResponse::Error {
                     message: "lease_id must not be empty".into(),
                 }
             }
 
-            Ok(ControlRequest::AcquireSlice { chain_id }) => {
-                let resp = handler.acquire_slice(&vm_id, &chain_id).await;
+            Ok(ControlRequest::AcquireChain { chain_id }) => {
+                let resp = handler.acquire_chain(&vm_id, &chain_id).await;
                 if let ControlResponse::Acquired(ref lease) = resp
                     && let Err(err) = lease.validate()
                 {
@@ -257,8 +257,8 @@ async fn serve_connection<H: ControlHandler>(
                 }
             }
 
-            Ok(ControlRequest::ReleaseSlice { lease_id }) => {
-                handler.release_slice(&vm_id, &lease_id).await
+            Ok(ControlRequest::ReleaseChain { lease_id }) => {
+                handler.release_chain(&vm_id, &lease_id).await
             }
 
             Err(err) => ControlResponse::Error {
@@ -365,21 +365,21 @@ impl ControlClient {
         Ok(response)
     }
 
-    pub async fn acquire_slice(
+    pub async fn acquire_chain(
         &mut self,
         chain_id: impl Into<String>,
     ) -> Result<ControlResponse, Error> {
-        self.send(&ControlRequest::AcquireSlice {
+        self.send(&ControlRequest::AcquireChain {
             chain_id: chain_id.into(),
         })
         .await
     }
 
-    pub async fn release_slice(
+    pub async fn release_chain(
         &mut self,
         lease_id: impl Into<String>,
     ) -> Result<ControlResponse, Error> {
-        self.send(&ControlRequest::ReleaseSlice {
+        self.send(&ControlRequest::ReleaseChain {
             lease_id: lease_id.into(),
         })
         .await
@@ -592,13 +592,13 @@ mod tests {
     }
 
     struct MockHandler {
-        slices: HashMap<String, (u64, Vec<LinearSegment>)>,
+        chains: HashMap<String, (u64, Vec<LinearSegment>)>,
         leases: Mutex<Vec<(String, String)>>,
     }
 
     impl ControlHandler for MockHandler {
-        async fn acquire_slice(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
-            let Some((size_bytes, segments)) = self.slices.get(chain_id) else {
+        async fn acquire_chain(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
+            let Some((size_bytes, segments)) = self.chains.get(chain_id) else {
                 return ControlResponse::NotFound {
                     chain_id: chain_id.to_owned(),
                 };
@@ -608,7 +608,7 @@ mod tests {
             let lease_id = format!("{vm_id}-lease-{}", leases.len() + 1);
             leases.push((vm_id.to_owned(), lease_id.clone()));
 
-            ControlResponse::Acquired(SliceLease {
+            ControlResponse::Acquired(ChainLease {
                 lease_id,
                 chain_id: chain_id.to_owned(),
                 size_bytes: *size_bytes,
@@ -616,7 +616,7 @@ mod tests {
             })
         }
 
-        async fn release_slice(&self, vm_id: &str, lease_id: &str) -> ControlResponse {
+        async fn release_chain(&self, vm_id: &str, lease_id: &str) -> ControlResponse {
             let mut leases = self.leases.lock().unwrap();
             let before = leases.len();
             leases.retain(|(v, l)| !(v == vm_id && l == lease_id));
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn formats_multi_segment_dm_linear_table() {
-        let lease = SliceLease {
+        let lease = ChainLease {
             lease_id: "lease-1".into(),
             chain_id: "sha256:abc".into(),
             size_bytes: 5 * 1024 * 1024,
@@ -666,7 +666,7 @@ mod tests {
         };
         assert!(matches!(unaligned.validate(), Err(Error::InvalidLease(_))));
 
-        let gap_lease = SliceLease {
+        let gap_lease = ChainLease {
             lease_id: "lease-1".into(),
             chain_id: "sha256:abc".into(),
             size_bytes: 4096,
@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acquire_and_release_slice_round_trip() {
+    async fn acquire_and_release_chain_round_trip() {
         let sock = TempSocket::new("roundtrip");
         let segments = vec![
             LinearSegment {
@@ -709,14 +709,14 @@ mod tests {
                 physical_start_sector: 24576,
             },
         ];
-        let mut slices = HashMap::new();
-        slices.insert(
+        let mut chains = HashMap::new();
+        chains.insert(
             "sha256:base-layer".to_owned(),
             (4 * 1024 * 1024, segments.clone()),
         );
 
         let handler = Arc::new(MockHandler {
-            slices,
+            chains,
             leases: Mutex::new(Vec::new()),
         });
         let server = VmControlServer::bind("vm-42", &sock.path, Arc::clone(&handler)).unwrap();
@@ -724,7 +724,7 @@ mod tests {
 
         let mut client = ControlClient::connect(&sock.path).await.unwrap();
 
-        let miss = client.acquire_slice("sha256:missing").await.unwrap();
+        let miss = client.acquire_chain("sha256:missing").await.unwrap();
         assert_eq!(
             miss,
             ControlResponse::NotFound {
@@ -732,7 +732,7 @@ mod tests {
             }
         );
 
-        let acquired = client.acquire_slice("sha256:base-layer").await.unwrap();
+        let acquired = client.acquire_chain("sha256:base-layer").await.unwrap();
         let lease = match acquired {
             ControlResponse::Acquired(lease) => lease,
             other => panic!("expected Acquired, got {other:?}"),
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(lease.segments, segments);
         assert_eq!(handler.leases.lock().unwrap().len(), 1);
 
-        let released = client.release_slice(&lease.lease_id).await.unwrap();
+        let released = client.release_chain(&lease.lease_id).await.unwrap();
         assert_eq!(released, ControlResponse::Released);
         assert!(handler.leases.lock().unwrap().is_empty());
 

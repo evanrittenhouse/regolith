@@ -1,3 +1,7 @@
+pub mod pool;
+
+pub use pool::{PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES};
+
 use std::path::{Path, PathBuf};
 
 use serde::ser::SerializeStruct;

@@ -46,8 +46,8 @@ pub enum Error {
     #[error("Firecracker API returned HTTP {status}: {message}")]
     Api { status: u16, message: String },
 
-    /// A control-plane slice lease or `dm-linear` segment failed validation.
-    #[error("invalid slice lease: {0}")]
+    /// A control-plane chain lease or `dm-linear` segment failed validation.
+    #[error("invalid chain lease: {0}")]
     InvalidLease(String),
 
     /// A control-plane frame exceeded the maximum allowed size.
@@ -57,4 +57,19 @@ pub enum Error {
     /// The control-plane peer closed the connection before sending a complete response.
     #[error("control peer closed connection unexpectedly")]
     UnexpectedEof,
+
+    /// The `pmem` pool capacity is zero or not aligned to the slab size.
+    #[error("invalid pmem pool capacity {0} bytes: must be a non-zero multiple of slab size")]
+    InvalidPoolCapacity(u64),
+
+    /// The `pmem` pool does not have enough free slabs to store a chain.
+    #[error("pmem pool exhausted: needed {needed_slabs} slabs, only {available_slabs} available")]
+    PoolExhausted {
+        needed_slabs: usize,
+        available_slabs: usize,
+    },
+
+    /// A chain insertion or lease operation was given invalid arguments.
+    #[error("invalid chain operation: {0}")]
+    InvalidChain(String),
 }

@@ -132,7 +132,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::control::{ControlClient, ControlResponse, LinearSegment, SliceLease};
+    use crate::control::{ChainLease, ControlClient, ControlResponse, LinearSegment};
 
     struct TempSocket {
         path: PathBuf,
@@ -224,8 +224,8 @@ mod tests {
     struct StaticHandler;
 
     impl ControlHandler for StaticHandler {
-        async fn acquire_slice(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
-            ControlResponse::Acquired(SliceLease {
+        async fn acquire_chain(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
+            ControlResponse::Acquired(ChainLease {
                 lease_id: format!("{vm_id}-1"),
                 chain_id: chain_id.to_owned(),
                 size_bytes: 2 * 1024 * 1024,
@@ -237,7 +237,7 @@ mod tests {
             })
         }
 
-        async fn release_slice(&self, _vm_id: &str, _lease_id: &str) -> ControlResponse {
+        async fn release_chain(&self, _vm_id: &str, _lease_id: &str) -> ControlResponse {
             ControlResponse::Released
         }
     }
@@ -357,7 +357,7 @@ mod tests {
 
         let ctrl_task = tokio::spawn(async move { ctrl_server.accept_one().await.unwrap() });
         let mut guest = ControlClient::connect(&control_sock.path).await.unwrap();
-        let resp = guest.acquire_slice("sha256:base").await.unwrap();
+        let resp = guest.acquire_chain("sha256:base").await.unwrap();
         match resp {
             ControlResponse::Acquired(lease) => {
                 assert_eq!(lease.lease_id, "vm-1-1");

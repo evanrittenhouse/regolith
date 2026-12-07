@@ -1,7 +1,6 @@
 //! Node-side shared EROFS `virtio-pmem` and control-plane `virtio-vsock` integration for
 //! Firecracker microVMs.
 
-pub mod chain;
 pub mod chain_cache;
 pub mod error;
 pub mod snapshotter;

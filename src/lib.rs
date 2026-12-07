@@ -2,17 +2,19 @@
 //! Firecracker microVMs.
 
 pub mod chain;
-pub mod client;
-pub mod control;
+pub mod chain_cache;
 pub mod error;
-pub mod pmem;
+pub mod snapshotter;
+pub mod vmm_client;
 pub mod vsock;
 
-pub use client::FirecrackerClient;
-pub use control::{
-    ChainLease, ControlClient, ControlHandler, ControlRequest, ControlResponse, LinearSegment,
-    VmControlServer, vsock_host_socket_path,
+pub use chain_cache::{
+    ControlHandler, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SharedPmem, VmControlServer,
 };
 pub use error::Error;
-pub use pmem::{PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SharedPmem};
+pub use snapshotter::{
+    ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, ErofsSnapshotter,
+    LinearSegment, vsock_host_socket_path,
+};
+pub use vmm_client::FirecrackerClient;
 pub use vsock::{MIN_GUEST_CID, VsockDevice};

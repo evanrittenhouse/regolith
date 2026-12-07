@@ -33,12 +33,28 @@ impl Serialize for SharedPmem {
 
 impl SharedPmem {
     /// Creates a read-only shared `virtio-pmem` device definition pointing at a host backing file.
-    pub fn new(id: impl Into<String>, path_on_host: impl Into<PathBuf>) -> Self {
-        Self {
-            id: id.into(),
-            path_on_host: path_on_host.into(),
-            root_device: false,
+    pub fn try_new(id: impl Into<String>, path_on_host: impl Into<PathBuf>) -> Result<Self, Error> {
+        let id = id.into();
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(Error::InvalidPmemId(id));
         }
+
+        let path_on_host = path_on_host.into();
+        if path_on_host.to_str().is_none_or(str::is_empty) {
+            return Err(Error::InvalidPath(path_on_host));
+        }
+
+        Ok(Self {
+            id,
+            path_on_host,
+            root_device: false,
+        })
     }
 
     /// Sets whether Firecracker exposes this `pmem` device as the microVM root device.
@@ -58,27 +74,6 @@ impl SharedPmem {
     pub fn is_root_device(&self) -> bool {
         self.root_device
     }
-
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        if !is_valid_pmem_id(&self.id) {
-            return Err(Error::InvalidPmemId(self.id.clone()));
-        }
-
-        if self.path_on_host.to_str().is_none_or(str::is_empty) {
-            return Err(Error::InvalidPath(self.path_on_host.clone()));
-        }
-
-        Ok(())
-    }
-}
-
-fn is_valid_pmem_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[cfg(test)]
@@ -87,7 +82,7 @@ mod tests {
 
     #[test]
     fn serializes_default_shared_pmem_as_read_only() {
-        let pmem = SharedPmem::new("pmem0", "/var/cache/erofs/pool.img");
+        let pmem = SharedPmem::try_new("pmem0", "/var/cache/erofs/pool.img").unwrap();
         let value = serde_json::to_value(&pmem).unwrap();
         assert_eq!(
             value,
@@ -102,7 +97,8 @@ mod tests {
 
     #[test]
     fn serializes_root_device_flag() {
-        let pmem = SharedPmem::new("base_rootfs.1", "/var/cache/erofs/base.erofs")
+        let pmem = SharedPmem::try_new("base_rootfs.1", "/var/cache/erofs/base.erofs")
+            .unwrap()
             .with_root_device(true);
 
         let value = serde_json::to_value(&pmem).unwrap();
@@ -120,13 +116,11 @@ mod tests {
     #[test]
     fn rejects_invalid_pmem_ids_and_empty_paths() {
         for bad_id in ["", ".", "..", "a/b", "pmem id", "id?x=1"] {
-            let err = SharedPmem::new(bad_id, "/var/cache/erofs/pool.img")
-                .validate()
-                .unwrap_err();
+            let err = SharedPmem::try_new(bad_id, "/var/cache/erofs/pool.img").unwrap_err();
             assert!(matches!(err, Error::InvalidPmemId(_)));
         }
 
-        let err = SharedPmem::new("pmem0", "").validate().unwrap_err();
+        let err = SharedPmem::try_new("pmem0", "").unwrap_err();
         assert!(matches!(err, Error::InvalidPath(_)));
     }
 }

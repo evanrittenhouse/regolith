@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::vsock_host_socket_path;
+use crate::snapshotter::proto::vsock_host_socket_path;
 use crate::error::Error;
 
 /// Minimum valid Firecracker guest CID (0 = hypervisor, 1 = loopback, 2 = host).

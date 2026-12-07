@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::SharedPmem;
-use crate::control::{
-    ChainLease, ControlHandler, ControlResponse, DAX_ALIGN_BYTES, DAX_ALIGN_SECTORS, LinearSegment,
-    SECTOR_SIZE,
+use crate::snapshotter::proto::{
+    ChainLease, DAX_ALIGN_BYTES, DAX_ALIGN_SECTORS, LinearSegment, SECTOR_SIZE,
 };
 use crate::error::Error;
 
@@ -137,8 +136,8 @@ impl PmemPool {
     }
 
     /// Builds a read-only [`SharedPmem`] configuration pointing at this pool's backing file.
-    pub fn shared_pmem(&self, id: impl Into<String>) -> SharedPmem {
-        SharedPmem::new(id, &self.path)
+    pub fn shared_pmem(&self, id: impl Into<String>) -> Result<SharedPmem, Error> {
+        SharedPmem::try_new(id, &self.path)
     }
 
     /// Inserts an EROFS image file into the pool under `chain_id`.
@@ -376,26 +375,6 @@ impl PmemPool {
     }
 }
 
-impl ControlHandler for PmemPool {
-    async fn acquire_chain(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
-        match self.acquire_lease(vm_id, chain_id) {
-            Some(lease) => ControlResponse::Acquired(lease),
-            None => ControlResponse::NotFound {
-                chain_id: chain_id.to_owned(),
-            },
-        }
-    }
-
-    async fn release_chain(&self, vm_id: &str, lease_id: &str) -> ControlResponse {
-        match self.release_lease(vm_id, lease_id) {
-            Ok(()) => ControlResponse::Released,
-            Err(err) => ControlResponse::Error {
-                message: err.to_string(),
-            },
-        }
-    }
-}
-
 /// Converts an ordered list of allocated slab indices into coalesced 4 KiB-aligned `dm-linear`
 /// segments covering `size_bytes`.
 fn coalesce_segments(slabs: &[u64], size_bytes: u64) -> Vec<LinearSegment> {
@@ -455,11 +434,9 @@ fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
 mod tests {
     use std::fs;
     use std::io::Cursor;
-    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::control::{ControlClient, VmControlServer};
 
     struct TempFile {
         path: PathBuf,
@@ -597,33 +574,5 @@ mod tests {
 
         assert_eq!(pool.release_vm_leases("vm-b"), 1);
         assert_eq!(pool.free_slab_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn pool_serves_control_plane_requests_end_to_end() {
-        let pool_file = TempFile::new("e2e");
-        let sock_file = TempFile::new("e2e-sock");
-
-        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
-        let data = vec![0x42u8; 4096];
-        pool.insert_chain_from_reader("sha256:shared-base", &mut Cursor::new(&data), 4096)
-            .unwrap();
-
-        let server = VmControlServer::bind("vm-9", &sock_file.path, Arc::clone(&pool)).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
-
-        let mut client = ControlClient::connect(&sock_file.path).await.unwrap();
-        let resp = client.acquire_chain("sha256:shared-base").await.unwrap();
-        let lease = match resp {
-            ControlResponse::Acquired(lease) => lease,
-            other => panic!("expected Acquired, got {other:?}"),
-        };
-        assert_eq!(lease.to_dm_table("/dev/pmem0"), "0 8 linear /dev/pmem0 0");
-
-        let released = client.release_chain(&lease.lease_id).await.unwrap();
-        assert_eq!(released, ControlResponse::Released);
-
-        drop(client);
-        server_task.await.unwrap();
     }
 }

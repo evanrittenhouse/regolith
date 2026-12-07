@@ -11,9 +11,9 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::UnixStream;
 
-use crate::control::{ControlHandler, VmControlServer};
+use crate::chain_cache::daemon::{ControlHandler, VmControlServer};
 use crate::error::Error;
-use crate::pmem::SharedPmem;
+use crate::chain_cache::pmem::SharedPmem;
 use crate::vsock::VsockDevice;
 
 /// Async client that configures shared `virtio-pmem` and control-plane `virtio-vsock` devices
@@ -42,7 +42,6 @@ impl FirecrackerClient {
 
     /// Sends `PUT /pmem/{id}` to the Firecracker API socket with `pmem` as JSON.
     pub async fn mount_pmem(&self, pmem: &SharedPmem) -> Result<(), Error> {
-        pmem.validate()?;
         let body = serde_json::to_vec(pmem)?;
         self.put_json(&format!("/pmem/{}", pmem.id()), body).await
     }
@@ -132,7 +131,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::control::{ChainLease, ControlClient, ControlResponse, LinearSegment};
+    use crate::snapshotter::proto::{
+        ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment,
+    };
 
     struct TempSocket {
         path: PathBuf,
@@ -224,21 +225,22 @@ mod tests {
     struct StaticHandler;
 
     impl ControlHandler for StaticHandler {
-        async fn acquire_chain(&self, vm_id: &str, chain_id: &str) -> ControlResponse {
-            ControlResponse::Acquired(ChainLease {
-                lease_id: format!("{vm_id}-1"),
-                chain_id: chain_id.to_owned(),
-                size_bytes: 2 * 1024 * 1024,
-                segments: vec![LinearSegment {
-                    logical_start_sector: 0,
-                    sector_count: 4096,
-                    physical_start_sector: 0,
-                }],
-            })
-        }
-
-        async fn release_chain(&self, _vm_id: &str, _lease_id: &str) -> ControlResponse {
-            ControlResponse::Released
+        async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
+            match request {
+                ControlRequest::AcquireChain { chain_id } => {
+                    ControlResponse::Acquired(ChainLease {
+                        lease_id: format!("{vm_id}-1"),
+                        chain_id,
+                        size_bytes: 2 * 1024 * 1024,
+                        segments: vec![LinearSegment {
+                            logical_start_sector: 0,
+                            sector_count: 4096,
+                            physical_start_sector: 0,
+                        }],
+                    })
+                }
+                ControlRequest::ReleaseChain { .. } => ControlResponse::Released,
+            }
         }
     }
 
@@ -247,7 +249,7 @@ mod tests {
         let sock = TempSocket::new("ok");
         let (rx, server) = spawn_mock_firecracker(&sock.path, StatusCode::NO_CONTENT, "");
 
-        let pmem = SharedPmem::new("pmem-pool", "/var/cache/erofs/pool.img");
+        let pmem = SharedPmem::try_new("pmem-pool", "/var/cache/erofs/pool.img").unwrap();
         let client = FirecrackerClient::new(&sock.path);
 
         client.mount_pmem(&pmem).await.unwrap();
@@ -277,7 +279,7 @@ mod tests {
             r#"{"fault_message":"Invalid path_on_host"}"#,
         );
 
-        let pmem = SharedPmem::new("pmem0", "/nonexistent.img");
+        let pmem = SharedPmem::try_new("pmem0", "/nonexistent.img").unwrap();
         let client = FirecrackerClient::new(&sock.path);
 
         let err = client.mount_pmem(&pmem).await.unwrap_err();
@@ -298,7 +300,7 @@ mod tests {
         let (rx_a, server_a) = spawn_mock_firecracker(&sock_a.path, StatusCode::NO_CONTENT, "");
         let (rx_b, server_b) = spawn_mock_firecracker(&sock_b.path, StatusCode::NO_CONTENT, "");
 
-        let shared = SharedPmem::new("erofs-pool", "/var/cache/erofs/pool.img");
+        let shared = SharedPmem::try_new("erofs-pool", "/var/cache/erofs/pool.img").unwrap();
         let client_a = FirecrackerClient::new(&sock_a.path);
         let client_b = FirecrackerClient::new(&sock_b.path);
 
@@ -318,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn mount_pmem_errors_when_socket_is_missing() {
         let sock = TempSocket::new("missing");
-        let pmem = SharedPmem::new("pmem0", "/var/cache/erofs/pool.img");
+        let pmem = SharedPmem::try_new("pmem0", "/var/cache/erofs/pool.img").unwrap();
         let client = FirecrackerClient::new(&sock.path);
 
         let err = client.mount_pmem(&pmem).await.unwrap_err();
@@ -356,8 +358,13 @@ mod tests {
         );
 
         let ctrl_task = tokio::spawn(async move { ctrl_server.accept_one().await.unwrap() });
-        let mut guest = ControlClient::connect(&control_sock.path).await.unwrap();
-        let resp = guest.acquire_chain("sha256:base").await.unwrap();
+        let mut guest = ControlPlaneClient::connect(&control_sock.path).await.unwrap();
+        let resp = guest
+            .send(&ControlRequest::AcquireChain {
+                chain_id: "sha256:base".into(),
+            })
+            .await
+            .unwrap();
         match resp {
             ControlResponse::Acquired(lease) => {
                 assert_eq!(lease.lease_id, "vm-1-1");

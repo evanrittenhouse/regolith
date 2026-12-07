@@ -1,12 +1,14 @@
+pub mod dm;
 pub mod proto;
 
+pub use dm::DmLinearDevice;
 pub use proto::{
     ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment,
     vsock_host_socket_path,
 };
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::vec::IntoIter;
 
 use containerd_snapshots::api::types::Mount;
@@ -17,10 +19,14 @@ use tokio_stream::Iter;
 
 use crate::error::Error;
 
+const DEFAULT_PMEM_DEVICE: &str = "/dev/pmem0";
+const DEFAULT_SNAPSHOT_ROOT: &str = "/var/lib/erofs-layer-share";
 const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
 
 pub struct ErofsSnapshotter {
     client: Mutex<ControlPlaneClient>,
+    pmem_device: PathBuf,
+    root: PathBuf,
 }
 
 impl ErofsSnapshotter {
@@ -31,6 +37,8 @@ impl ErofsSnapshotter {
 
             return Ok(Self {
                 client: Mutex::new(client),
+                pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
+                root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
             });
         }
 
@@ -50,7 +58,21 @@ impl ErofsSnapshotter {
 
         Ok(Self {
             client: Mutex::new(client),
+            pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
+            root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
         })
+    }
+
+    pub fn with_pmem_device(mut self, pmem_device: impl Into<PathBuf>) -> Self {
+        self.pmem_device = pmem_device.into();
+
+        self
+    }
+
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+
+        self
     }
 
     pub async fn request_chain(&self, chain_id: &str) -> Result<Option<ChainLease>, Error> {
@@ -71,6 +93,25 @@ impl ErofsSnapshotter {
                 Err(Error::InvalidChain("unexpected released response".into()))
             }
         }
+    }
+
+    fn build_overlay_mount(&self, dir_name: &str, lowerdir: &Path) -> Result<Mount, Error> {
+        let snap_dir = self.root.join("snapshots").join(dir_name);
+        let upperdir = snap_dir.join("upper");
+        let workdir = snap_dir.join("work");
+        std::fs::create_dir_all(&upperdir)?;
+        std::fs::create_dir_all(&workdir)?;
+
+        Ok(Mount {
+            r#type: "overlay".into(),
+            source: "overlay".into(),
+            target: String::new(),
+            options: vec![
+                format!("workdir={}", workdir.display()),
+                format!("upperdir={}", upperdir.display()),
+                format!("lowerdir={}", lowerdir.display()),
+            ],
+        })
     }
 }
 
@@ -110,16 +151,32 @@ impl Snapshotter for ErofsSnapshotter {
             .get(SNAPSHOT_REF_LABEL)
             .map(String::as_str)
             .filter(|id| !id.is_empty())
-            .or_else(|| (!parent.is_empty()).then_some(parent.as_str()));
+            .or_else(|| (!parent.is_empty()).then_some(parent.as_str()))
+            .ok_or_else(|| tonic::Status::invalid_argument("missing chain_id in labels or parent"))?;
 
-        if let Some(chain_id) = chain_id {
-            let _lease = self
-                .request_chain(chain_id)
-                .await
-                .map_err(|err| tonic::Status::internal(err.to_string()))?;
+        let lease = self
+            .request_chain(chain_id)
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
+            .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
+
+        // TODO: we can reuse the same dm-linear devices between containers on the same guest
+        // rather than blindly creating new ones for each chain that we see.
+        let device = DmLinearDevice::create(&lease, &self.pmem_device)
+            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+        let lowerdir = self.root.join("lower").join(device.name());
+        if let Err(err) = device.mount_erofs_dax(&lowerdir) {
+            let _ = device.remove();
+
+            return Err(tonic::Status::internal(err.to_string()));
         }
 
-        todo!()
+        let mount = self
+            .build_overlay_mount(device.name(), &lowerdir)
+            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+        Ok(vec![mount])
     }
 
     async fn view(
@@ -243,6 +300,47 @@ mod tests {
         assert_eq!(hit.chain_id, "sha256:base");
         assert_eq!(hit.to_dm_table("/dev/pmem0"), "0 8 linear /dev/pmem0 0");
 
+        drop(snapshotter);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn builds_overlay_mount_with_upper_work_and_lower_dirs() {
+        let pool_file = TempPath::new("ovl-pool.img");
+        let sock_file = TempPath::new("ovl-vm.sock");
+        let root_dir = TempPath::new("ovl-root");
+
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
+        let server =
+            VmControlServer::bind("vm-1", &sock_file.path, Arc::new(PoolHandler(pool))).unwrap();
+        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+
+        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+            .await
+            .unwrap()
+            .with_root(&root_dir.path);
+
+        let lowerdir = root_dir.path.join("lower").join("els-vm-1-1");
+        let mount = snapshotter
+            .build_overlay_mount("els-vm-1-1", &lowerdir)
+            .unwrap();
+
+        let expected_upper = root_dir.path.join("snapshots/els-vm-1-1/upper");
+        let expected_work = root_dir.path.join("snapshots/els-vm-1-1/work");
+        assert!(expected_upper.is_dir());
+        assert!(expected_work.is_dir());
+        assert_eq!(mount.r#type, "overlay");
+        assert_eq!(mount.source, "overlay");
+        assert_eq!(
+            mount.options,
+            vec![
+                format!("workdir={}", expected_work.display()),
+                format!("upperdir={}", expected_upper.display()),
+                format!("lowerdir={}", lowerdir.display()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);
         server_task.await.unwrap();
     }

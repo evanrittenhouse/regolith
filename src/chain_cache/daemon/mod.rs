@@ -1,11 +1,12 @@
+pub mod fetcher;
 pub mod server;
 
+pub use fetcher::{ChainFetcher, OciFetcher};
 pub use server::VmControlServer;
 
 use std::sync::Arc;
 
 use super::pmem::PmemPool;
-use crate::chain_cache::ChainFetcher;
 use crate::snapshotter::{ControlRequest, ControlResponse};
 
 pub struct HostDaemon<F> {
@@ -32,12 +33,16 @@ impl<F> HostDaemon<F> {
 impl<F: ChainFetcher> HostDaemon<F> {
     pub async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
         match request {
-            ControlRequest::AcquireChainLease { chain_id } => {
+            ControlRequest::AcquireChainLease { chain_id, source } => {
                 if let Some(lease) = self.pool.acquire_lease(vm_id, &chain_id) {
                     return ControlResponse::Acquired(lease);
                 }
 
-                let erofs_path = match self.fetcher.fetch_chain(&chain_id).await {
+                let Some(source) = source else {
+                    return ControlResponse::NotFound { chain_id };
+                };
+
+                let erofs_path = match self.fetcher.fetch(&source).await {
                     Ok(Some(path)) => path,
                     Ok(None) => return ControlResponse::NotFound { chain_id },
                     Err(err) => {
@@ -82,7 +87,7 @@ mod tests {
     use super::super::pmem::SLAB_SIZE_BYTES;
     use super::*;
     use crate::error::Error;
-    use crate::snapshotter::ErofsSnapshotter;
+    use crate::snapshotter::{ErofsSnapshotter, OciLayerSource};
 
     struct TempPath {
         path: PathBuf,
@@ -116,10 +121,10 @@ mod tests {
     }
 
     impl ChainFetcher for MapFetcher {
-        async fn fetch_chain(&self, chain_id: &str) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             self.fetch_count.fetch_add(1, Ordering::SeqCst);
 
-            Ok(self.files.get(chain_id).cloned())
+            Ok(self.files.get(&source.layer_digest).cloned())
         }
     }
 
@@ -131,7 +136,7 @@ mod tests {
         fs::write(&erofs_file.path, vec![0xABu8; 4096]).unwrap();
 
         let mut files = HashMap::new();
-        files.insert("sha256:cold-base".to_owned(), erofs_file.path.clone());
+        files.insert("sha256:cold-digest".to_owned(), erofs_file.path.clone());
 
         let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
         let daemon = Arc::new(HostDaemon::new(
@@ -149,8 +154,13 @@ mod tests {
             .await
             .unwrap();
 
+        let source = OciLayerSource {
+            image_ref: "docker.io/library/ubuntu:24.04".into(),
+            layer_digest: "sha256:cold-digest".into(),
+        };
+
         let first = snapshotter
-            .request_chain("sha256:cold-base")
+            .request_chain("sha256:cold-base", Some(source.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -159,14 +169,23 @@ mod tests {
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 1);
 
         let second = snapshotter
-            .request_chain("sha256:cold-base")
+            .request_chain("sha256:cold-base", Some(source))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(second.segments, first.segments);
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 1);
 
-        let miss = snapshotter.request_chain("sha256:unknown").await.unwrap();
+        let miss = snapshotter
+            .request_chain(
+                "sha256:unknown",
+                Some(OciLayerSource {
+                    image_ref: "docker.io/library/ubuntu:24.04".into(),
+                    layer_digest: "sha256:missing-digest".into(),
+                }),
+            )
+            .await
+            .unwrap();
         assert!(miss.is_none());
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 2);
 

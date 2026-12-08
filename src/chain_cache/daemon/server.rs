@@ -62,7 +62,7 @@ async fn serve_connection<F: ChainFetcher>(
 
     while let Some(line) = read_line_frame(&transport, &mut read_buf).await? {
         let response = match serde_json::from_slice::<ControlRequest>(&line) {
-            Ok(ControlRequest::AcquireChainLease { ref chain_id }) if chain_id.is_empty() => {
+            Ok(ControlRequest::AcquireChainLease { ref chain_id, .. }) if chain_id.is_empty() => {
                 ControlResponse::Error {
                     message: "chain_id must not be empty".into(),
                 }
@@ -109,7 +109,7 @@ mod tests {
 
     use super::*;
     use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
-    use crate::snapshotter::proto::{ControlPlaneClient, LinearSegment};
+    use crate::snapshotter::proto::{ControlPlaneClient, LinearSegment, OciLayerSource};
 
     struct TempPath {
         path: PathBuf,
@@ -140,7 +140,7 @@ mod tests {
     struct NoopFetcher;
 
     impl ChainFetcher for NoopFetcher {
-        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             Ok(None)
         }
     }
@@ -168,6 +168,7 @@ mod tests {
         let miss = client
             .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:missing".into(),
+                source: None,
             })
             .await
             .unwrap();
@@ -181,6 +182,7 @@ mod tests {
         let acquired = client
             .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:base-layer".into(),
+                source: None,
             })
             .await
             .unwrap();

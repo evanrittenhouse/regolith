@@ -8,13 +8,13 @@ pub mod vmm_client;
 pub mod vsock;
 
 pub use chain_cache::{
-    ChainFetcher, HostDaemon, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SharedPmem,
+    ChainFetcher, HostDaemon, OciFetcher, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SharedPmem,
     VmControlServer,
 };
 pub use error::Error;
 pub use snapshotter::{
     ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, DmLinearDevice,
-    ErofsSnapshotter, LinearSegment, vsock_host_socket_path,
+    ErofsSnapshotter, LinearSegment, OciLayerSource, vsock_host_socket_path,
 };
 pub use vmm_client::FirecrackerClient;
 pub use vsock::{MIN_GUEST_CID, VsockDevice};

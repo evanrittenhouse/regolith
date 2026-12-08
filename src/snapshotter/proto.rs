@@ -132,12 +132,24 @@ impl ChainLease {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciLayerSource {
+    pub image_ref: String,
+    pub layer_digest: String,
+}
+
 /// Guest-to-host control-plane request sent over Firecracker vsock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     /// Requests a read-only `pmem` lease and `dm-linear` table for `chain_id`.
-    AcquireChainLease { chain_id: String },
+    AcquireChainLease {
+        // TODO: is there a way to consolidate chain_id and source?
+        chain_id: String,
+        /// OCI references used on a cold-cache miss, since registries cannot be queried by `chain_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<OciLayerSource>,
+    },
     /// Releases a previously acquired lease so the host can reclaim its slabs once unreferenced.
     ReleaseChainLease { lease_id: String },
 }

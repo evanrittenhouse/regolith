@@ -135,7 +135,9 @@ mod tests {
     use std::io::Cursor;
 
     use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
-    use crate::snapshotter::proto::{ControlPlaneClient, ControlRequest, ControlResponse};
+    use crate::snapshotter::proto::{
+        ControlPlaneClient, ControlRequest, ControlResponse, OciLayerSource,
+    };
 
     struct TempSocket {
         path: PathBuf,
@@ -227,7 +229,7 @@ mod tests {
     struct NoopFetcher;
 
     impl ChainFetcher for NoopFetcher {
-        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             Ok(None)
         }
     }
@@ -359,6 +361,7 @@ mod tests {
         let resp = guest
             .send(&ControlRequest::AcquireChainLease {
                 chain_id: "sha256:base".into(),
+                source: None,
             })
             .await
             .unwrap();

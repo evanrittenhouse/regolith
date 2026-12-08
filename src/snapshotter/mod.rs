@@ -3,7 +3,7 @@ pub mod proto;
 
 pub use dm::DmLinearDevice;
 pub use proto::{
-    ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment,
+    ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment, OciLayerSource,
     vsock_host_socket_path,
 };
 
@@ -22,6 +22,8 @@ use crate::error::Error;
 const DEFAULT_PMEM_DEVICE: &str = "/dev/pmem0";
 const DEFAULT_SNAPSHOT_ROOT: &str = "/var/lib/erofs-layer-share";
 const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
+const CRI_IMAGE_NAME_LABEL: &str = "containerd.io/snapshot/cri.image-name";
+const CRI_LAYER_DIGEST_LABEL: &str = "containerd.io/snapshot/cri.layer-digest";
 
 pub struct ErofsSnapshotter {
     client: Mutex<ControlPlaneClient>,
@@ -75,13 +77,18 @@ impl ErofsSnapshotter {
         self
     }
 
-    pub async fn request_chain(&self, chain_id: &str) -> Result<Option<ChainLease>, Error> {
+    pub async fn request_chain(
+        &self,
+        chain_id: &str,
+        source: Option<OciLayerSource>,
+    ) -> Result<Option<ChainLease>, Error> {
         let response = self
             .client
             .lock()
             .await
             .send(&ControlRequest::AcquireChainLease {
                 chain_id: chain_id.to_owned(),
+                source,
             })
             .await?;
 
@@ -156,8 +163,19 @@ impl Snapshotter for ErofsSnapshotter {
                 tonic::Status::invalid_argument("missing chain_id in labels or parent")
             })?;
 
+        let source = match (
+            labels.get(CRI_IMAGE_NAME_LABEL).filter(|s| !s.is_empty()),
+            labels.get(CRI_LAYER_DIGEST_LABEL).filter(|s| !s.is_empty()),
+        ) {
+            (Some(image_ref), Some(layer_digest)) => Some(OciLayerSource {
+                image_ref: image_ref.clone(),
+                layer_digest: layer_digest.clone(),
+            }),
+            _ => None,
+        };
+
         let lease = self
-            .request_chain(chain_id)
+            .request_chain(chain_id, source)
             .await
             .map_err(|err| tonic::Status::internal(err.to_string()))?
             .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
@@ -228,7 +246,7 @@ mod tests {
     struct NoopFetcher;
 
     impl ChainFetcher for NoopFetcher {
-        async fn fetch_chain(&self, _chain_id: &str) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             Ok(None)
         }
     }
@@ -277,11 +295,14 @@ mod tests {
             .await
             .unwrap();
 
-        let miss = snapshotter.request_chain("sha256:missing").await.unwrap();
+        let miss = snapshotter
+            .request_chain("sha256:missing", None)
+            .await
+            .unwrap();
         assert!(miss.is_none());
 
         let hit = snapshotter
-            .request_chain("sha256:base")
+            .request_chain("sha256:base", None)
             .await
             .unwrap()
             .unwrap();

@@ -8,6 +8,7 @@ pub use proto::{
 };
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::SystemTime;
@@ -27,22 +28,35 @@ const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
 const CRI_IMAGE_NAME_LABEL: &str = "containerd.io/snapshot/cri.image-name";
 const CRI_LAYER_DIGEST_LABEL: &str = "containerd.io/snapshot/cri.layer-digest";
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotKind {
+    Active,
+    Committed,
+}
+
 struct SnapshotRecord {
+    kind: SnapshotKind,
     name: String,
     parent: String,
     labels: HashMap<String, String>,
     created_at: SystemTime,
     updated_at: SystemTime,
-    _lowerdir: PathBuf,
-    _lease_id: Option<String>,
-    _device: Option<DmLinearDevice>,
+    /// Upperdir and workdir for the snapshot.
+    snapshot_dir: Option<PathBuf>,
+    lowerdir: PathBuf,
+    lease_id: Option<String>,
+    device: Option<DmLinearDevice>,
 }
 
 impl SnapshotRecord {
     /// Constructs a fresh `Info` because `containerd_snapshots::Info` does not implement `Clone`.
     fn to_info(&self) -> Info {
         Info {
-            kind: Kind::Committed,
+            kind: match self.kind {
+                SnapshotKind::Active => Kind::Active,
+                SnapshotKind::Committed => Kind::Committed,
+            },
             name: self.name.clone(),
             parent: self.parent.clone(),
             labels: self.labels.clone(),
@@ -53,6 +67,7 @@ impl SnapshotRecord {
 }
 
 pub struct ErofsSnapshotter {
+    // Tokio mutex makes it easier to work across the await points here
     client: Mutex<ControlPlaneClient>,
     pmem_device: PathBuf,
     root: PathBuf,
@@ -181,14 +196,16 @@ impl ErofsSnapshotter {
         self.snapshots.lock().unwrap().insert(
             chain_id.to_owned(),
             SnapshotRecord {
+                kind: SnapshotKind::Committed,
                 name: chain_id.to_owned(),
                 parent,
                 labels,
                 created_at: now,
                 updated_at: now,
-                _lowerdir: lowerdir,
-                _lease_id: Some(lease.lease_id),
-                _device: Some(device),
+                snapshot_dir: None,
+                lowerdir,
+                lease_id: Some(lease.lease_id),
+                device: Some(device),
             },
         );
 
@@ -248,10 +265,10 @@ impl Snapshotter for ErofsSnapshotter {
             _ => None,
         };
 
-        // Containerd sets containerd.io/snapshot.ref during image pull. Returning AlreadyExists
-        // after committing the remote layer tells containerd to skip downloading/unpacking it.
-        // https://containerd.io/docs/2.1/remote-snapshotter/#snapshotter-apis-for-querying-remote-snapshots
         if let Some(target_ref) = snapshot_ref {
+            // Containerd sets containerd.io/snapshot.ref during image pull. Returning AlreadyExists
+            // after committing the remote layer tells containerd to skip downloading/unpacking it.
+            // https://containerd.io/docs/2.1/remote-snapshotter/#snapshotter-apis-for-querying-remote-snapshots
             let already_committed = self.snapshots.lock().unwrap().contains_key(target_ref);
             if !already_committed {
                 self.mount_chain_snapshot(target_ref, parent, labels.clone(), source)
@@ -282,8 +299,106 @@ impl Snapshotter for ErofsSnapshotter {
         todo!()
     }
 
-    async fn remove(&self, _key: String) -> Result<(), Self::Error> {
-        todo!()
+    async fn remove(&self, key: String) -> Result<(), Self::Error> {
+        // Unfortunately, the compiler forces us to put this in a block to ensure that
+        // `snapshot`/`snapshots` are not held across the client's await point.
+        let lease_id = {
+            let mut snapshots = self.snapshots.lock().unwrap();
+            for snapshot in snapshots.values() {
+                if snapshot.parent == key {
+                    return Err(tonic::Status::failed_precondition(
+                        "key is parent for existing snapshot",
+                    ));
+                }
+            }
+
+            let Some(snapshot) = snapshots.get_mut(&key) else {
+                return Err(tonic::Status::not_found(format!(
+                    "snapshot {key} not found"
+                )));
+            };
+
+            // TODO: we currently hold `snapshots` across all of this blocking I/O. This is to
+            // avoid taking the lock again when we remove the key - we only want to remove the key after
+            // all deletions have been confirmed. We may want to reacquire the lock after the I/O,
+            // depending on perf.
+            //
+            // This also depends on workload - if microVMs start running multiple containers
+            // together, we'll want to fix this, deduplicate dm-linear devices, etc.
+            match snapshot.kind {
+                SnapshotKind::Active => {
+                    // Remove upperdir and workdir.
+                    let snapshot_dir = snapshot
+                        .snapshot_dir
+                        .as_ref()
+                        .expect("active snapshot must have upper/workdirs");
+
+                    if let Err(err) = fs::remove_dir_all(snapshot_dir)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(tonic::Status::internal(err.to_string()));
+                    }
+                }
+                SnapshotKind::Committed => {
+                    // Unmount the dm-linear device and remove the mountpoint.
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::ffi::CString;
+                        use std::os::unix::ffi::OsStrExt;
+
+                        let cstr = CString::new(snapshot.lowerdir.as_os_str().as_bytes())
+                            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+                        let ret = unsafe { libc::umount2(cstr.as_ptr(), 0) };
+                        if ret < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+                                return Err(tonic::Status::internal(err.to_string()));
+                            }
+                        }
+                    }
+
+                    if let Err(err) = fs::remove_dir(&snapshot.lowerdir)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(tonic::Status::internal(err.to_string()));
+                    }
+                }
+            };
+
+            if let Some(device) = snapshot.device.as_ref() {
+                device
+                    .remove()
+                    .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+                snapshot.device = None;
+            }
+
+            snapshot.lease_id.clone()
+        };
+
+        if let Some(lease_id) = lease_id {
+            let resp = self
+                .client
+                .lock()
+                .await
+                .send(&ControlRequest::ReleaseChainLease { lease_id })
+                .await
+                .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+            if let ControlResponse::Error { message } = resp {
+                return Err(tonic::Status::internal(message));
+            }
+        }
+
+        // Only remove once the full deletion has completed. containerd's GC cycle retries `remove()`
+        // on error.
+        self.snapshots
+            .lock()
+            .unwrap()
+            .remove(&key)
+            .ok_or_else(|| tonic::Status::not_found(format!("snapshot {key} not found")))?;
+
+        Ok(())
     }
 
     async fn list(
@@ -450,14 +565,16 @@ mod tests {
         snapshotter.snapshots.lock().unwrap().insert(
             "sha256:base".into(),
             SnapshotRecord {
+                kind: SnapshotKind::Committed,
                 name: "sha256:base".into(),
                 parent: String::new(),
                 labels: HashMap::new(),
                 created_at: now,
                 updated_at: now,
-                _lowerdir: root_dir.path.join("lower/els-vm-1-1"),
-                _lease_id: None,
-                _device: None,
+                snapshot_dir: None,
+                lowerdir: root_dir.path.join("lower/els-vm-1-1"),
+                lease_id: None,
+                device: None,
             },
         );
 

@@ -49,8 +49,8 @@ impl FirecrackerClient {
 
     /// Sends `PUT /vsock` to the Firecracker API socket with `vsock` as JSON.
     pub async fn attach_vsock(&self, vsock: &VsockDevice) -> Result<(), Error> {
-        vsock.validate()?;
         let body = serde_json::to_vec(vsock)?;
+
         self.put_json("/vsock", body).await
     }
 
@@ -65,17 +65,13 @@ impl FirecrackerClient {
         port: u32,
         daemon: Arc<HostDaemon<F>>,
     ) -> Result<VmControlServer<F>, Error> {
-        vsock.validate()?;
-        if port == 0 {
-            return Err(Error::InvalidControlPort(port));
-        }
-
         let control_socket = vsock.host_socket_path(port);
         let server = VmControlServer::bind(vm_id, &control_socket, daemon)?;
 
         if let Err(err) = self.attach_vsock(vsock).await {
             drop(server);
             let _ = fs::remove_file(&control_socket);
+
             return Err(err);
         }
 

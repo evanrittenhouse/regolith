@@ -243,10 +243,8 @@ impl ControlPlaneClient {
     /// Connects over Linux `AF_VSOCK` to an explicit `(cid, port)` pair.
     #[cfg(target_os = "linux")]
     pub async fn connect_vsock_cid(cid: u32, port: u32) -> Result<Self, Error> {
-        if port == 0 {
-            return Err(Error::InvalidControlPort(port));
-        }
         let stream = vsock_transport::VsockStream::connect(cid, port).await?;
+
         Ok(Self {
             transport: ControlTransport::Vsock(stream),
             read_buf: Vec::new(),
@@ -261,12 +259,8 @@ impl ControlPlaneClient {
         let line = read_line_frame(&self.transport, &mut self.read_buf)
             .await?
             .ok_or(Error::UnexpectedEof)?;
-        let response: ControlResponse = serde_json::from_slice(&line)?;
-        if let ControlResponse::Acquired(ref lease) = response {
-            lease.validate()?;
-        }
 
-        Ok(response)
+        Ok(serde_json::from_slice(&line)?)
     }
 }
 

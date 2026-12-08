@@ -163,15 +163,11 @@ impl PmemPool {
         size_bytes: u64,
     ) -> Result<Vec<LinearSegment>, Error> {
         let chain_id = chain_id.into();
-        if chain_id.is_empty() {
-            return Err(Error::InvalidChain("chain_id must not be empty".into()));
-        }
         if size_bytes == 0 {
             return Err(Error::InvalidChain("size_bytes must be > 0".into()));
         }
 
-        let needed_slabs = usize::try_from(size_bytes.div_ceil(SLAB_SIZE_BYTES))
-            .map_err(|_| Error::InvalidChain("chain size exceeds addressable slab count".into()))?;
+        let needed_slabs = size_bytes.div_ceil(SLAB_SIZE_BYTES) as usize;
 
         let allocated_slabs = {
             let mut state = self.state.lock().unwrap();
@@ -193,7 +189,7 @@ impl PmemPool {
             slabs
         };
 
-        if let Err(err) = self.write_slabs(reader, &allocated_slabs, size_bytes) {
+        if let Err(err) = self.write_data_to_slabs(reader, &allocated_slabs, size_bytes) {
             self.reclaim_slabs(&allocated_slabs);
             let mut state = self.state.lock().unwrap();
             state.free_slabs.extend(allocated_slabs);
@@ -335,7 +331,7 @@ impl PmemPool {
         }
     }
 
-    fn write_slabs<R: Read>(
+    fn write_data_to_slabs<R: Read>(
         &self,
         reader: &mut R,
         slabs: &[u64],

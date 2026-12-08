@@ -10,18 +10,6 @@ pub enum Error {
     #[error("invalid Firecracker pmem id: {0:?}")]
     InvalidPmemId(String),
 
-    /// The vsock guest CID is reserved (must be `>= 3`).
-    #[error("invalid Firecracker vsock guest_cid {0}: must be >= 3")]
-    InvalidGuestCid(u32),
-
-    /// The optional `vsock_id` is empty.
-    #[error("invalid Firecracker vsock_id: {0:?}")]
-    InvalidVsockId(String),
-
-    /// The control-plane vsock port is invalid (must be `> 0`).
-    #[error("invalid control-plane vsock port: {0}")]
-    InvalidControlPort(u32),
-
     /// The host path is empty or contains non-UTF-8 bytes.
     #[error("invalid host device path: {}", .0.display())]
     InvalidPath(PathBuf),

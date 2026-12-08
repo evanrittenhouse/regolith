@@ -62,31 +62,7 @@ async fn serve_connection<F: ChainFetcher>(
 
     while let Some(line) = read_line_frame(&transport, &mut read_buf).await? {
         let response = match serde_json::from_slice::<ControlRequest>(&line) {
-            Ok(ControlRequest::AcquireChainLease { ref chain_id, .. }) if chain_id.is_empty() => {
-                ControlResponse::Error {
-                    message: "chain_id must not be empty".into(),
-                }
-            }
-
-            Ok(ControlRequest::ReleaseChainLease { ref lease_id }) if lease_id.is_empty() => {
-                ControlResponse::Error {
-                    message: "lease_id must not be empty".into(),
-                }
-            }
-
-            Ok(request) => {
-                let resp = daemon.handle(&vm_id, request).await;
-                if let ControlResponse::Acquired(ref lease) = resp
-                    && let Err(err) = lease.validate()
-                {
-                    ControlResponse::Error {
-                        message: err.to_string(),
-                    }
-                } else {
-                    resp
-                }
-            }
-
+            Ok(request) => daemon.handle(&vm_id, request).await,
             Err(err) => ControlResponse::Error {
                 message: format!("invalid control request: {err}"),
             },

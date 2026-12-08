@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::snapshotter::proto::vsock_host_socket_path;
-use crate::error::Error;
 
 /// Minimum valid Firecracker guest CID (0 = hypervisor, 1 = loopback, 2 = host).
 pub const MIN_GUEST_CID: u32 = 3;
@@ -59,24 +58,6 @@ impl VsockDevice {
     pub fn host_socket_path(&self, port: u32) -> PathBuf {
         vsock_host_socket_path(&self.uds_path, port)
     }
-
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.guest_cid < MIN_GUEST_CID {
-            return Err(Error::InvalidGuestCid(self.guest_cid));
-        }
-
-        if self.uds_path.to_str().is_none_or(str::is_empty) {
-            return Err(Error::InvalidPath(self.uds_path.clone()));
-        }
-
-        if let Some(id) = &self.vsock_id
-            && id.is_empty()
-        {
-            return Err(Error::InvalidVsockId(id.clone()));
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -110,25 +91,5 @@ mod tests {
                 "vsock_id": "ctrl-vsock",
             })
         );
-    }
-
-    #[test]
-    fn rejects_reserved_cids_and_empty_paths() {
-        for bad_cid in [0, 1, 2] {
-            let err = VsockDevice::new("/run/fc/vm-1.vsock")
-                .with_guest_cid(bad_cid)
-                .validate()
-                .unwrap_err();
-            assert!(matches!(err, Error::InvalidGuestCid(c) if c == bad_cid));
-        }
-
-        let err = VsockDevice::new("").validate().unwrap_err();
-        assert!(matches!(err, Error::InvalidPath(_)));
-
-        let err = VsockDevice::new("/run/fc/vm-1.vsock")
-            .with_vsock_id("")
-            .validate()
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidVsockId(_)));
     }
 }

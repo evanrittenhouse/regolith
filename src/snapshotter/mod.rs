@@ -291,7 +291,15 @@ impl Snapshotter for ErofsSnapshotter {
         _snapshotter: String,
         _filters: Vec<String>,
     ) -> Result<Self::InfoStream, Self::Error> {
-        todo!()
+        let infos: Vec<_> = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .values()
+            .map(|record| Ok(record.to_info()))
+            .collect();
+
+        Ok(tokio_stream::iter(infos))
     }
 }
 

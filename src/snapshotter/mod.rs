@@ -9,11 +9,13 @@ pub use proto::{
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use std::time::SystemTime;
 use std::vec::IntoIter;
 
 use containerd_snapshots::api::types::Mount;
 use containerd_snapshots::tonic;
-use containerd_snapshots::{Info, Snapshotter, Usage};
+use containerd_snapshots::{Info, Kind, Snapshotter, Usage};
 use tokio::sync::Mutex;
 use tokio_stream::Iter;
 
@@ -25,10 +27,36 @@ const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
 const CRI_IMAGE_NAME_LABEL: &str = "containerd.io/snapshot/cri.image-name";
 const CRI_LAYER_DIGEST_LABEL: &str = "containerd.io/snapshot/cri.layer-digest";
 
+struct SnapshotRecord {
+    name: String,
+    parent: String,
+    labels: HashMap<String, String>,
+    created_at: SystemTime,
+    updated_at: SystemTime,
+    _lowerdir: PathBuf,
+    _lease_id: Option<String>,
+    _device: Option<DmLinearDevice>,
+}
+
+impl SnapshotRecord {
+    /// Constructs a fresh `Info` because `containerd_snapshots::Info` does not implement `Clone`.
+    fn to_info(&self) -> Info {
+        Info {
+            kind: Kind::Committed,
+            name: self.name.clone(),
+            parent: self.parent.clone(),
+            labels: self.labels.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 pub struct ErofsSnapshotter {
     client: Mutex<ControlPlaneClient>,
     pmem_device: PathBuf,
     root: PathBuf,
+    snapshots: StdMutex<HashMap<String, SnapshotRecord>>,
 }
 
 impl ErofsSnapshotter {
@@ -41,6 +69,7 @@ impl ErofsSnapshotter {
                 client: Mutex::new(client),
                 pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
                 root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
+                snapshots: StdMutex::new(HashMap::new()),
             });
         }
 
@@ -62,6 +91,7 @@ impl ErofsSnapshotter {
             client: Mutex::new(client),
             pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
             root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
+            snapshots: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -102,6 +132,7 @@ impl ErofsSnapshotter {
         }
     }
 
+    #[allow(dead_code)]
     fn build_overlay_mount(&self, dir_name: &str, lowerdir: &Path) -> Result<Mount, Error> {
         let snap_dir = self.root.join("snapshots").join(dir_name);
         let upperdir = snap_dir.join("upper");
@@ -120,6 +151,49 @@ impl ErofsSnapshotter {
             ],
         })
     }
+
+    /// Mount a chain's snapshot as a lowerdir. We first create a dm-linear device off the pmem
+    /// pools' backing blocks, then mount it as EROFS and dax=always.
+    async fn mount_chain_snapshot(
+        &self,
+        chain_id: &str,
+        parent: String,
+        labels: HashMap<String, String>,
+        source: Option<OciLayerSource>,
+    ) -> Result<(), tonic::Status> {
+        let lease = self
+            .request_chain(chain_id, source)
+            .await
+            .map_err(|err| tonic::Status::internal(err.to_string()))?
+            .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
+
+        let device = DmLinearDevice::create(&lease, &self.pmem_device)
+            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+        let lowerdir = self.root.join("lower").join(device.name());
+        if let Err(err) = device.mount_erofs_dax(&lowerdir) {
+            let _ = device.remove();
+
+            return Err(tonic::Status::internal(err.to_string()));
+        }
+
+        let now = SystemTime::now();
+        self.snapshots.lock().unwrap().insert(
+            chain_id.to_owned(),
+            SnapshotRecord {
+                name: chain_id.to_owned(),
+                parent,
+                labels,
+                created_at: now,
+                updated_at: now,
+                _lowerdir: lowerdir,
+                _lease_id: Some(lease.lease_id),
+                _device: Some(device),
+            },
+        );
+
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -127,8 +201,13 @@ impl Snapshotter for ErofsSnapshotter {
     type Error = tonic::Status;
     type InfoStream = Iter<IntoIter<Result<Info, Self::Error>>>;
 
-    async fn stat(&self, _key: String) -> Result<Info, Self::Error> {
-        todo!()
+    async fn stat(&self, key: String) -> Result<Info, Self::Error> {
+        let snapshots = self.snapshots.lock().unwrap();
+        let record = snapshots
+            .get(&key)
+            .ok_or_else(|| tonic::Status::not_found(format!("snapshot {key} not found")))?;
+
+        Ok(record.to_info())
     }
 
     async fn update(
@@ -153,15 +232,10 @@ impl Snapshotter for ErofsSnapshotter {
         parent: String,
         labels: HashMap<String, String>,
     ) -> Result<Vec<Mount>, Self::Error> {
-        // Containerd passes the target ChainID in containerd.io/snapshot.ref for remote snapshotters.
-        let chain_id = labels
+        let snapshot_ref = labels
             .get(SNAPSHOT_REF_LABEL)
             .map(String::as_str)
-            .filter(|id| !id.is_empty())
-            .or_else(|| (!parent.is_empty()).then_some(parent.as_str()))
-            .ok_or_else(|| {
-                tonic::Status::invalid_argument("missing chain_id in labels or parent")
-            })?;
+            .filter(|id| !id.is_empty());
 
         let source = match (
             labels.get(CRI_IMAGE_NAME_LABEL).filter(|s| !s.is_empty()),
@@ -174,29 +248,20 @@ impl Snapshotter for ErofsSnapshotter {
             _ => None,
         };
 
-        let lease = self
-            .request_chain(chain_id, source)
-            .await
-            .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
+        // Containerd sets containerd.io/snapshot.ref during image pull. Returning AlreadyExists
+        // after committing the remote layer tells containerd to skip downloading/unpacking it.
+        // https://containerd.io/docs/2.1/remote-snapshotter/#snapshotter-apis-for-querying-remote-snapshots
+        if let Some(target_ref) = snapshot_ref {
+            let already_committed = self.snapshots.lock().unwrap().contains_key(target_ref);
+            if !already_committed {
+                self.mount_chain_snapshot(target_ref, parent, labels.clone(), source)
+                    .await?;
+            }
 
-        // TODO: we can reuse the same dm-linear devices between containers on the same guest
-        // rather than blindly creating new ones for each chain that we see.
-        let device = DmLinearDevice::create(&lease, &self.pmem_device)
-            .map_err(|err| tonic::Status::internal(err.to_string()))?;
-
-        let lowerdir = self.root.join("lower").join(device.name());
-        if let Err(err) = device.mount_erofs_dax(&lowerdir) {
-            let _ = device.remove();
-
-            return Err(tonic::Status::internal(err.to_string()));
+            return Err(tonic::Status::already_exists(target_ref));
         }
 
-        let mount = self
-            .build_overlay_mount(device.name(), &lowerdir)
-            .map_err(|err| tonic::Status::internal(err.to_string()))?;
-
-        Ok(vec![mount])
+        todo!("container creation prepare")
     }
 
     async fn view(
@@ -348,6 +413,56 @@ mod tests {
                 format!("lowerdir={}", lowerdir.display()),
             ]
         );
+
+        let _ = fs::remove_dir_all(&root_dir.path);
+        drop(snapshotter);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_returns_already_exists_and_stat_returns_committed_on_pull() {
+        let pool_file = TempPath::new("prep-pool.img");
+        let sock_file = TempPath::new("prep-vm.sock");
+        let root_dir = TempPath::new("prep-root");
+
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+        let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
+        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+
+        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+            .await
+            .unwrap()
+            .with_root(&root_dir.path);
+
+        let not_found = snapshotter.stat("sha256:missing".into()).await.unwrap_err();
+        assert_eq!(not_found.code(), tonic::Code::NotFound);
+
+        let now = SystemTime::now();
+        snapshotter.snapshots.lock().unwrap().insert(
+            "sha256:base".into(),
+            SnapshotRecord {
+                name: "sha256:base".into(),
+                parent: String::new(),
+                labels: HashMap::new(),
+                created_at: now,
+                updated_at: now,
+                _lowerdir: root_dir.path.join("lower/els-vm-1-1"),
+                _lease_id: None,
+                _device: None,
+            },
+        );
+
+        let mut pull_labels = HashMap::new();
+        pull_labels.insert(SNAPSHOT_REF_LABEL.into(), "sha256:base".into());
+        let pull_err = snapshotter
+            .prepare("extract-1".into(), String::new(), pull_labels)
+            .await
+            .unwrap_err();
+        assert_eq!(pull_err.code(), tonic::Code::AlreadyExists);
+
+        let info = snapshotter.stat("sha256:base".into()).await.unwrap();
+        assert_eq!(info.kind, Kind::Committed);
 
         let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);

@@ -15,7 +15,7 @@ use crate::chain_cache::ChainFetcher;
 use crate::chain_cache::daemon::{CachePolicy, HostDaemon, VmControlServer};
 use crate::chain_cache::pmem::SharedPmem;
 use crate::error::Error;
-use crate::vsock::VsockDevice;
+use super::vsock::VsockDevice;
 
 /// Async client that configures shared `virtio-pmem` and control-plane `virtio-vsock` devices
 /// on a Firecracker microVM over its API socket.

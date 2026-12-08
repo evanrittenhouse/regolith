@@ -5,7 +5,6 @@ pub mod chain_cache;
 pub mod error;
 pub mod snapshotter;
 pub mod vmm_client;
-pub mod vsock;
 
 pub use chain_cache::{
     CachePolicy, ChainFetcher, HostDaemon, LruCache, OciFetcher, PMEM_ALIGN_BYTES, PmemPool,
@@ -16,5 +15,4 @@ pub use snapshotter::{
     ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, DmLinearDevice,
     ErofsSnapshotter, LinearSegment, OciLayerSource, vsock_host_socket_path,
 };
-pub use vmm_client::FirecrackerClient;
-pub use vsock::{MIN_GUEST_CID, VsockDevice};
+pub use vmm_client::{FirecrackerClient, MIN_GUEST_CID, VsockDevice};

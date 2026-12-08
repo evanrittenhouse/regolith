@@ -5,7 +5,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::SharedPmem;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
+
 use crate::error::Error;
 use crate::snapshotter::proto::{
     ChainLease, DAX_ALIGN_BYTES, DAX_ALIGN_SECTORS, LinearSegment, SECTOR_SIZE,
@@ -23,6 +25,74 @@ pub const PMEM_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
 pub const SLAB_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 
 const SLAB_SIZE_SECTORS: u64 = SLAB_SIZE_BYTES / SECTOR_SIZE;
+
+/// Host-side EROFS pool file shared read-only across Firecracker microVMs via `virtio-pmem`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SharedPmem {
+    id: String,
+    path_on_host: PathBuf,
+    root_device: bool,
+}
+
+impl Serialize for SharedPmem {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("SharedPmem", 4)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("path_on_host", &self.path_on_host)?;
+        state.serialize_field("root_device", &self.root_device)?;
+        state.serialize_field("read_only", &true)?;
+        state.end()
+    }
+}
+
+impl SharedPmem {
+    /// Creates a read-only shared `virtio-pmem` device definition pointing at a host backing file.
+    pub fn try_new(id: impl Into<String>, path_on_host: impl Into<PathBuf>) -> Result<Self, Error> {
+        let id = id.into();
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(Error::InvalidPmemId(id));
+        }
+
+        let path_on_host = path_on_host.into();
+        if path_on_host.to_str().is_none_or(str::is_empty) {
+            return Err(Error::InvalidPath(path_on_host));
+        }
+
+        Ok(Self {
+            id,
+            path_on_host,
+            root_device: false,
+        })
+    }
+
+    /// Sets whether Firecracker exposes this `pmem` device as the microVM root device.
+    pub fn with_root_device(mut self, root_device: bool) -> Self {
+        self.root_device = root_device;
+
+        self
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn path_on_host(&self) -> &Path {
+        &self.path_on_host
+    }
+
+    pub fn is_root_device(&self) -> bool {
+        self.root_device
+    }
+}
 
 struct ChainEntry {
     size_bytes: u64,
@@ -164,6 +234,7 @@ impl PmemPool {
     ) -> Result<Vec<LinearSegment>, Error> {
         let mut src = File::open(erofs_path)?;
         let size_bytes = src.metadata()?.len();
+
         self.insert_chain_from_reader(chain_id, &mut src, size_bytes)
     }
 
@@ -189,6 +260,7 @@ impl PmemPool {
             if let Some(existing) = state.chains.get(&chain_id) {
                 return Ok(existing.segments.clone());
             }
+
             if state.free_slabs.len() < needed_slabs {
                 return Err(Error::PoolExhausted {
                     needed_slabs,
@@ -201,6 +273,7 @@ impl PmemPool {
                 let slab = state.free_slabs.pop_first().unwrap();
                 slabs.push(slab);
             }
+
             slabs
         };
 
@@ -208,6 +281,7 @@ impl PmemPool {
             self.reclaim_slabs(&allocated_slabs);
             let mut state = self.state.lock().unwrap();
             state.free_slabs.extend(allocated_slabs);
+
             return Err(err);
         }
 
@@ -223,6 +297,7 @@ impl PmemPool {
                 .unwrap()
                 .free_slabs
                 .extend(allocated_slabs);
+
             return Ok(existing_segments);
         }
 
@@ -236,6 +311,7 @@ impl PmemPool {
                 evict_on_release: false,
             },
         );
+
         Ok(segments)
     }
 
@@ -247,6 +323,7 @@ impl PmemPool {
             if chain.evict_on_release {
                 return None;
             }
+
             (chain.size_bytes, chain.segments.clone())
         };
 
@@ -297,6 +374,7 @@ impl PmemPool {
             self.reclaim_slabs(&slabs);
             self.state.lock().unwrap().free_slabs.extend(slabs);
         }
+
         Ok(())
     }
 
@@ -318,6 +396,7 @@ impl PmemPool {
                     reclaimed.extend(slabs);
                 }
             }
+
             (vm_leases.len(), reclaimed)
         };
 
@@ -329,6 +408,7 @@ impl PmemPool {
                 .free_slabs
                 .extend(reclaimed_slabs);
         }
+
         released_count
     }
 
@@ -340,6 +420,7 @@ impl PmemPool {
         if let Some(slabs) = reclaimed {
             self.reclaim_slabs(&slabs);
             self.state.lock().unwrap().free_slabs.extend(slabs);
+
             Ok(true)
         } else {
             Ok(false)
@@ -368,6 +449,7 @@ impl PmemPool {
                         "chain reader ended before size_bytes were written",
                     )));
                 }
+
                 self.file.write_all_at(&buf[..n], slab_offset)?;
                 slab_offset += n as u64;
                 slab_remaining -= n as u64;
@@ -376,6 +458,7 @@ impl PmemPool {
         }
 
         self.file.sync_data()?;
+
         Ok(())
     }
 
@@ -430,6 +513,7 @@ fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
             len as libc::off_t,
         )
     };
+
     if ret == 0 {
         Ok(())
     } else {
@@ -465,6 +549,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = fs::remove_file(&path);
+
             Self { path }
         }
     }
@@ -473,6 +558,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+
+    #[test]
+    fn serializes_default_shared_pmem_as_read_only() {
+        let pmem = SharedPmem::try_new("pmem0", "/var/cache/erofs/pool.img").unwrap();
+        let value = serde_json::to_value(&pmem).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": "pmem0",
+                "path_on_host": "/var/cache/erofs/pool.img",
+                "root_device": false,
+                "read_only": true,
+            })
+        );
+    }
+
+    #[test]
+    fn serializes_root_device_flag() {
+        let pmem = SharedPmem::try_new("base_rootfs.1", "/var/cache/erofs/base.erofs")
+            .unwrap()
+            .with_root_device(true);
+
+        let value = serde_json::to_value(&pmem).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": "base_rootfs.1",
+                "path_on_host": "/var/cache/erofs/base.erofs",
+                "root_device": true,
+                "read_only": true,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_pmem_ids_and_empty_paths() {
+        for bad_id in ["", ".", "..", "a/b", "pmem id", "id?x=1"] {
+            let err = SharedPmem::try_new(bad_id, "/var/cache/erofs/pool.img").unwrap_err();
+            assert!(matches!(err, Error::InvalidPmemId(_)));
+        }
+
+        let err = SharedPmem::try_new("pmem0", "").unwrap_err();
+        assert!(matches!(err, Error::InvalidPath(_)));
     }
 
     #[test]

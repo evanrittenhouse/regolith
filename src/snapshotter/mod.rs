@@ -28,7 +28,6 @@ const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
 const CRI_IMAGE_NAME_LABEL: &str = "containerd.io/snapshot/cri.image-name";
 const CRI_LAYER_DIGEST_LABEL: &str = "containerd.io/snapshot/cri.layer-digest";
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotKind {
     Active,
@@ -45,6 +44,7 @@ struct SnapshotRecord {
     /// Upperdir and workdir for the snapshot.
     snapshot_dir: Option<PathBuf>,
     lowerdir: PathBuf,
+    mount: Option<Mount>,
     lease_id: Option<String>,
     device: Option<DmLinearDevice>,
 }
@@ -147,13 +147,21 @@ impl ErofsSnapshotter {
         }
     }
 
-    #[allow(dead_code)]
-    fn build_overlay_mount(&self, dir_name: &str, lowerdir: &Path) -> Result<Mount, Error> {
-        let snap_dir = self.root.join("snapshots").join(dir_name);
+    fn build_overlay_mount(
+        &self,
+        snap_dir: &PathBuf,
+        lowerdirs: &[PathBuf],
+    ) -> Result<Mount, Error> {
         let upperdir = snap_dir.join("upper");
         let workdir = snap_dir.join("work");
         std::fs::create_dir_all(&upperdir)?;
         std::fs::create_dir_all(&workdir)?;
+
+        let lowerdir = lowerdirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
 
         Ok(Mount {
             r#type: "overlay".into(),
@@ -162,9 +170,27 @@ impl ErofsSnapshotter {
             options: vec![
                 format!("workdir={}", workdir.display()),
                 format!("upperdir={}", upperdir.display()),
-                format!("lowerdir={}", lowerdir.display()),
+                format!("lowerdir={lowerdir}"),
             ],
         })
+    }
+
+    /// Collect the lowerdirs of the chain to ensure that we get the entire overlayfs chain into
+    /// the container's rootfs.
+    fn collect_lowerdirs(&self, parent: &str) -> Result<Vec<PathBuf>, tonic::Status> {
+        let snapshots = self.snapshots.lock().unwrap();
+        let mut lowerdirs = Vec::new();
+        let mut current = parent;
+
+        while !current.is_empty() {
+            let record = snapshots.get(current).ok_or_else(|| {
+                tonic::Status::not_found(format!("parent snapshot {current} not found"))
+            })?;
+            lowerdirs.push(record.lowerdir.clone());
+            current = record.parent.as_str();
+        }
+
+        Ok(lowerdirs)
     }
 
     /// Mount a chain's snapshot as a lowerdir. We first create a dm-linear device off the pmem
@@ -204,12 +230,33 @@ impl ErofsSnapshotter {
                 updated_at: now,
                 snapshot_dir: None,
                 lowerdir,
+                mount: None,
                 lease_id: Some(lease.lease_id),
                 device: Some(device),
             },
         );
 
         Ok(())
+    }
+
+    /// Containerd's metadata wrapper (core/metadata/snapshot.go) sends internal keys
+    /// formatted like <namespace>/<id>/<key> (e.g. default/42/sha256:abc...). Sanitize to avoid
+    /// breaking overlayfs/creating nested directories.
+    fn sanitize_dir_name(key: &str) -> String {
+        key.chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    }
+
+    fn snapshot_dir(&self, key: &str) -> PathBuf {
+        let dir_name = Self::sanitize_dir_name(&key);
+        self.root.join("snapshots").join(dir_name)
     }
 }
 
@@ -239,13 +286,19 @@ impl Snapshotter for ErofsSnapshotter {
         todo!()
     }
 
-    async fn mounts(&self, _key: String) -> Result<Vec<Mount>, Self::Error> {
-        todo!()
+    async fn mounts(&self, key: String) -> Result<Vec<Mount>, Self::Error> {
+        let snapshots = self.snapshots.lock().unwrap();
+        let mount = snapshots
+            .get(&key)
+            .and_then(|record| record.mount.clone())
+            .ok_or_else(|| tonic::Status::not_found(format!("mounts for {key} not found")))?;
+
+        Ok(vec![mount])
     }
 
     async fn prepare(
         &self,
-        _key: String,
+        key: String,
         parent: String,
         labels: HashMap<String, String>,
     ) -> Result<Vec<Mount>, Self::Error> {
@@ -278,7 +331,39 @@ impl Snapshotter for ErofsSnapshotter {
             return Err(tonic::Status::already_exists(target_ref));
         }
 
-        todo!("container creation prepare")
+        if parent.is_empty() {
+            return Err(tonic::Status::invalid_argument("missing parent chain_id"));
+        }
+
+        if self.snapshots.lock().unwrap().contains_key(&key) {
+            return Err(tonic::Status::already_exists(key));
+        }
+
+        let lowerdirs = self.collect_lowerdirs(&parent)?;
+        let snap_dir = self.snapshot_dir(&key);
+        let mount = self
+            .build_overlay_mount(&snap_dir, &lowerdirs)
+            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+
+        let now = SystemTime::now();
+        self.snapshots.lock().unwrap().insert(
+            key.clone(),
+            SnapshotRecord {
+                kind: SnapshotKind::Active,
+                name: key,
+                parent,
+                labels,
+                created_at: now,
+                updated_at: now,
+                snapshot_dir: Some(snap_dir),
+                lowerdir: lowerdirs[0].clone(),
+                mount: Some(mount.clone()),
+                lease_id: None,
+                device: None,
+            },
+        );
+
+        Ok(vec![mount])
     }
 
     async fn view(
@@ -518,8 +603,9 @@ mod tests {
             .with_root(&root_dir.path);
 
         let lowerdir = root_dir.path.join("lower").join("els-vm-1-1");
+        let snap_dir = snapshotter.snapshot_dir("els-vm-1-1");
         let mount = snapshotter
-            .build_overlay_mount("els-vm-1-1", &lowerdir)
+            .build_overlay_mount(&snap_dir, &[lowerdir.clone()])
             .unwrap();
 
         let expected_upper = root_dir.path.join("snapshots/els-vm-1-1/upper");
@@ -573,6 +659,7 @@ mod tests {
                 updated_at: now,
                 snapshot_dir: None,
                 lowerdir: root_dir.path.join("lower/els-vm-1-1"),
+                mount: None,
                 lease_id: None,
                 device: None,
             },
@@ -588,6 +675,93 @@ mod tests {
 
         let info = snapshotter.stat("sha256:base".into()).await.unwrap();
         assert_eq!(info.kind, Kind::Committed);
+
+        let _ = fs::remove_dir_all(&root_dir.path);
+        drop(snapshotter);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepare_creates_active_overlay_snapshot_over_parent_chain() {
+        let pool_file = TempPath::new("ct-pool.img");
+        let sock_file = TempPath::new("ct-vm.sock");
+        let root_dir = TempPath::new("ct-root");
+
+        let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
+        let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
+        let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
+        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+
+        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+            .await
+            .unwrap()
+            .with_root(&root_dir.path);
+
+        let base_lower = root_dir.path.join("lower/els-base");
+        let top_lower = root_dir.path.join("lower/els-top");
+        let now = SystemTime::now();
+        {
+            let mut map = snapshotter.snapshots.lock().unwrap();
+            map.insert(
+                "sha256:base".into(),
+                SnapshotRecord {
+                    kind: SnapshotKind::Committed,
+                    name: "sha256:base".into(),
+                    parent: String::new(),
+                    labels: HashMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                    snapshot_dir: None,
+                    lowerdir: base_lower.clone(),
+                    mount: None,
+                    lease_id: None,
+                    device: None,
+                },
+            );
+            map.insert(
+                "sha256:top".into(),
+                SnapshotRecord {
+                    kind: SnapshotKind::Committed,
+                    name: "sha256:top".into(),
+                    parent: "sha256:base".into(),
+                    labels: HashMap::new(),
+                    created_at: now,
+                    updated_at: now,
+                    snapshot_dir: None,
+                    lowerdir: top_lower.clone(),
+                    mount: None,
+                    lease_id: None,
+                    device: None,
+                },
+            );
+        }
+
+        let mounts = snapshotter
+            .prepare("container-1".into(), "sha256:top".into(), HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].r#type, "overlay");
+        assert!(mounts[0].options.contains(&format!(
+            "lowerdir={}:{}",
+            top_lower.display(),
+            base_lower.display()
+        )));
+
+        assert_eq!(
+            snapshotter.mounts("container-1".into()).await.unwrap(),
+            mounts
+        );
+
+        let info = snapshotter.stat("container-1".into()).await.unwrap();
+        assert_eq!(info.kind, Kind::Active);
+        assert_eq!(info.parent, "sha256:top");
+
+        let dup = snapshotter
+            .prepare("container-1".into(), "sha256:top".into(), HashMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(dup.code(), tonic::Code::AlreadyExists);
 
         let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);

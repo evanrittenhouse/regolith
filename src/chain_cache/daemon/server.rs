@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::net::{UnixListener, UnixStream};
 
-use super::HostDaemon;
+use super::{CachePolicy, HostDaemon, SecondTouchLru};
 use crate::chain_cache::ChainFetcher;
 use crate::error::Error;
 use crate::snapshotter::proto::{
@@ -12,17 +12,17 @@ use crate::snapshotter::proto::{
 
 /// Socket wrapper around the core daemon. Each VM has its own host-side UDS, so the struct must be
 /// per-VM.
-pub struct VmControlServer<F> {
+pub struct VmControlServer<F, C = SecondTouchLru> {
     vm_id: Arc<str>,
     listener: UnixListener,
-    daemon: Arc<HostDaemon<F>>,
+    daemon: Arc<HostDaemon<F, C>>,
 }
 
-impl<F: ChainFetcher> VmControlServer<F> {
+impl<F: ChainFetcher, C: CachePolicy> VmControlServer<F, C> {
     pub fn bind(
         vm_id: impl Into<String>,
         socket_path: impl AsRef<Path>,
-        daemon: Arc<HostDaemon<F>>,
+        daemon: Arc<HostDaemon<F, C>>,
     ) -> Result<Self, Error> {
         let listener = UnixListener::bind(socket_path)?;
 
@@ -52,10 +52,10 @@ impl<F: ChainFetcher> VmControlServer<F> {
     }
 }
 
-async fn serve_connection<F: ChainFetcher>(
+async fn serve_connection<F: ChainFetcher, C: CachePolicy>(
     stream: UnixStream,
     vm_id: Arc<str>,
-    daemon: Arc<HostDaemon<F>>,
+    daemon: Arc<HostDaemon<F, C>>,
 ) -> Result<(), Error> {
     let transport = ControlTransport::Unix(stream);
     let mut read_buf = Vec::new();

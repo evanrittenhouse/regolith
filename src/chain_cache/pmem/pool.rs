@@ -136,6 +136,21 @@ impl PmemPool {
         self.state.lock().unwrap().free_slabs.len()
     }
 
+    pub fn total_slab_count(&self) -> usize {
+        (self.capacity_bytes / SLAB_SIZE_BYTES) as usize
+    }
+
+    pub fn unleased_chains(&self) -> Vec<(String, usize)> {
+        self.state
+            .lock()
+            .unwrap()
+            .chains
+            .iter()
+            .filter(|(_, entry)| entry.active_leases.is_empty() && !entry.evict_on_release)
+            .map(|(chain_id, entry)| (chain_id.clone(), entry.slabs.len()))
+            .collect()
+    }
+
     /// Builds a read-only [`SharedPmem`] configuration pointing at this pool's backing file.
     pub fn shared_pmem(&self, id: impl Into<String>) -> Result<SharedPmem, Error> {
         SharedPmem::try_new(id, &self.path)

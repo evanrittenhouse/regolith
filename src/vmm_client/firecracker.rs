@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio::net::UnixStream;
 
 use crate::chain_cache::ChainFetcher;
-use crate::chain_cache::daemon::{HostDaemon, VmControlServer};
+use crate::chain_cache::daemon::{CachePolicy, HostDaemon, VmControlServer};
 use crate::chain_cache::pmem::SharedPmem;
 use crate::error::Error;
 use crate::vsock::VsockDevice;
@@ -58,13 +58,13 @@ impl FirecrackerClient {
     /// `vsock` to the microVM via `PUT /vsock`.
     ///
     /// If `PUT /vsock` fails, the bound listener socket file is removed before returning the error.
-    pub async fn attach_control_plane<F: ChainFetcher>(
+    pub async fn attach_control_plane<F: ChainFetcher, C: CachePolicy>(
         &self,
         vm_id: impl Into<String>,
         vsock: &VsockDevice,
         port: u32,
-        daemon: Arc<HostDaemon<F>>,
-    ) -> Result<VmControlServer<F>, Error> {
+        daemon: Arc<HostDaemon<F, C>>,
+    ) -> Result<VmControlServer<F, C>, Error> {
         let control_socket = vsock.host_socket_path(port);
         let server = VmControlServer::bind(vm_id, &control_socket, daemon)?;
 

@@ -8,8 +8,8 @@ pub mod vmm_client;
 pub mod vsock;
 
 pub use chain_cache::{
-    ChainFetcher, HostDaemon, OciFetcher, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SharedPmem,
-    VmControlServer,
+    CachePolicy, ChainFetcher, HostDaemon, LruCache, OciFetcher, PMEM_ALIGN_BYTES, PmemPool,
+    SLAB_SIZE_BYTES, SecondTouchLru, SharedPmem, VmControlServer,
 };
 pub use error::Error;
 pub use snapshotter::{

@@ -59,7 +59,6 @@ impl OciFetcher {
             // Uncompressed + noinline_data keeps blocks 4 KiB-aligned for guest FS-DAX.
             .args(["--tar=f", "-E", "noinline_data"])
             .arg(erofs_path)
-            .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -78,8 +77,6 @@ impl OciFetcher {
         };
 
         let output = child.wait_with_output()?;
-        copy_result?;
-
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -88,6 +85,8 @@ impl OciFetcher {
                 stderr.trim()
             ))));
         }
+
+        copy_result?;
 
         Ok(())
     }
@@ -181,13 +180,13 @@ mod tests {
 
     fn write_mock_mkfs(dir: &Path) -> PathBuf {
         let script_path = dir.join("mock-mkfs.sh");
-        // Verifies expected flags (--tar=f -E noinline_data <out> -) and copies stdin to <out>.
+        // Verifies expected flags (--tar=f -E noinline_data <out>) and copies stdin to <out>.
         let script = r#"#!/bin/sh
 set -eu
+[ "$#" -eq 4 ]
 [ "$1" = "--tar=f" ]
 [ "$2" = "-E" ]
 [ "$3" = "noinline_data" ]
-[ "$5" = "-" ]
 cat > "$4"
 "#;
         fs::write(&script_path, script).unwrap();

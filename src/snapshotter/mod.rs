@@ -25,7 +25,7 @@ use crate::error::Error;
 const DEFAULT_PMEM_DEVICE: &str = "/dev/pmem0";
 const DEFAULT_SNAPSHOT_ROOT: &str = "/var/lib/erofs-layer-share";
 const SNAPSHOT_REF_LABEL: &str = "containerd.io/snapshot.ref";
-const CRI_IMAGE_NAME_LABEL: &str = "containerd.io/snapshot/cri.image-name";
+const CRI_IMAGE_REF_LABEL: &str = "containerd.io/snapshot/cri.image-ref";
 const CRI_LAYER_DIGEST_LABEL: &str = "containerd.io/snapshot/cri.layer-digest";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -308,7 +308,7 @@ impl Snapshotter for ErofsSnapshotter {
             .filter(|id| !id.is_empty());
 
         let source = match (
-            labels.get(CRI_IMAGE_NAME_LABEL).filter(|s| !s.is_empty()),
+            labels.get(CRI_IMAGE_REF_LABEL).filter(|s| !s.is_empty()),
             labels.get(CRI_LAYER_DIGEST_LABEL).filter(|s| !s.is_empty()),
         ) {
             (Some(image_ref), Some(layer_digest)) => Some(OciLayerSource {

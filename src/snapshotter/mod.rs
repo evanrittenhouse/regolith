@@ -279,11 +279,11 @@ impl Snapshotter for ErofsSnapshotter {
         _info: Info,
         _fieldpaths: Option<Vec<String>>,
     ) -> Result<Info, Self::Error> {
-        todo!()
+        Err(tonic::Status::unimplemented("update is not implemented"))
     }
 
     async fn usage(&self, _key: String) -> Result<Usage, Self::Error> {
-        todo!()
+        Ok(Usage::default())
     }
 
     async fn mounts(&self, key: String) -> Result<Vec<Mount>, Self::Error> {
@@ -372,7 +372,7 @@ impl Snapshotter for ErofsSnapshotter {
         _parent: String,
         _labels: HashMap<String, String>,
     ) -> Result<Vec<Mount>, Self::Error> {
-        todo!()
+        Err(tonic::Status::unimplemented("view is not implemented"))
     }
 
     async fn commit(
@@ -381,7 +381,7 @@ impl Snapshotter for ErofsSnapshotter {
         _key: String,
         _labels: HashMap<String, String>,
     ) -> Result<(), Self::Error> {
-        todo!()
+        Err(tonic::Status::unimplemented("commit is not implemented"))
     }
 
     async fn remove(&self, key: String) -> Result<(), Self::Error> {

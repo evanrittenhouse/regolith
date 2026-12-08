@@ -6,6 +6,7 @@ description = "Node-side shared EROFS block device attachment for Firecracker mi
 
 [dependencies]
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 containerd-snapshots = "0.3"
 flate2 = "1"
 oci-client = "0.18"

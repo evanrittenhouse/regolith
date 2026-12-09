@@ -1,10 +1,12 @@
 pub mod cache;
 pub mod fetcher;
 pub mod server;
+pub mod settings;
 
 pub use cache::{CachePolicy, LruCache, SecondTouchLru};
 pub use fetcher::{ChainFetcher, OciFetcher};
 pub use server::VmControlServer;
+pub use settings::{DaemonSettings, MkfsErofsImageMethod};
 
 use std::sync::Arc;
 

@@ -9,6 +9,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 containerd-snapshots = "0.3"
 flate2 = "1"
+foundations = { version = "5", default-features = false, features = ["settings"] }
 oci-client = "0.18"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -16,7 +17,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 futures = "0.3.34"
 

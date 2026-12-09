@@ -7,8 +7,9 @@ pub mod snapshotter;
 pub mod vmm_client;
 
 pub use chain_cache::{
-    CachePolicy, ChainFetcher, HostDaemon, LruCache, OciFetcher, PMEM_ALIGN_BYTES, PmemPool,
-    SLAB_SIZE_BYTES, SecondTouchLru, SharedPmem, VmControlServer,
+    CachePolicy, ChainFetcher, DaemonSettings, HostDaemon, LruCache, MkfsErofsImageMethod,
+    OciFetcher, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SecondTouchLru, SharedPmem,
+    VmControlServer,
 };
 pub use error::Error;
 pub use snapshotter::{

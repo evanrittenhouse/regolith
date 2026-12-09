@@ -11,6 +11,7 @@ pub use proto::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
 use std::time::SystemTime;
 use std::vec::IntoIter;
@@ -147,50 +148,53 @@ impl ErofsSnapshotter {
         }
     }
 
-    fn build_overlay_mount(
-        &self,
-        snap_dir: &PathBuf,
-        lowerdirs: &[PathBuf],
-    ) -> Result<Mount, Error> {
-        let upperdir = snap_dir.join("upper");
-        let workdir = snap_dir.join("work");
-        std::fs::create_dir_all(&upperdir)?;
-        std::fs::create_dir_all(&workdir)?;
-
-        let lowerdir = lowerdirs
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(":");
-
-        Ok(Mount {
-            r#type: "overlay".into(),
-            source: "overlay".into(),
-            target: String::new(),
-            options: vec![
-                format!("workdir={}", workdir.display()),
-                format!("upperdir={}", upperdir.display()),
-                format!("lowerdir={lowerdir}"),
-            ],
-        })
-    }
-
-    /// Collect the lowerdirs of the chain to ensure that we get the entire overlayfs chain into
-    /// the container's rootfs.
-    fn collect_lowerdirs(&self, parent: &str) -> Result<Vec<PathBuf>, tonic::Status> {
-        let snapshots = self.snapshots.lock().unwrap();
+    /// Create a [`MountInfo`] for a given `key`, with parent `parent`. This walks the snapshot
+    /// tree, gathering the lowerdirs from the entire thing, then sticks them together. This also
+    /// creates the requisite upperdir and workdir for the mount.
+    fn create_mount(&self, key: &str, parent: &str) -> Result<MountInfo, Error> {
         let mut lowerdirs = Vec::new();
         let mut current = parent;
 
-        while !current.is_empty() {
-            let record = snapshots.get(current).ok_or_else(|| {
-                tonic::Status::not_found(format!("parent snapshot {current} not found"))
-            })?;
-            lowerdirs.push(record.lowerdir.clone());
-            current = record.parent.as_str();
+        {
+            let snapshots = self.snapshots.lock().unwrap();
+            while !current.is_empty() {
+                let record = snapshots.get(current).ok_or_else(|| {
+                    tonic::Status::not_found(format!("parent snapshot {current} not found"))
+                })?;
+                lowerdirs.push(record.lowerdir.clone());
+                current = record.parent.as_str();
+            }
         }
 
-        Ok(lowerdirs)
+        let dir_name = Self::sanitize_dir_name(&key);
+        let snapshot_dir = self.root.join("snapshots").join(dir_name);
+
+        let upperdir = snapshot_dir.join("upper");
+        let workdir = snapshot_dir.join("work");
+        std::fs::create_dir_all(&upperdir)?;
+        std::fs::create_dir_all(&workdir)?;
+
+        // !!! TODO !!! empty parnets can fail here apparently
+        let lowerdir = lowerdirs[0].clone();
+        let lowerdirs = lowerdirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>();
+
+        Ok(MountInfo {
+            mount: Mount {
+                r#type: "overlay".into(),
+                source: "overlay".into(),
+                target: String::new(),
+                options: vec![
+                    format!("workdir={}", workdir.display()),
+                    format!("upperdir={}", upperdir.display()),
+                    format!("lowerdir={}", lowerdirs.join(":")),
+                ],
+            },
+            snapshot_dir,
+            lowerdir,
+        })
     }
 
     /// Mount a chain's snapshot as a lowerdir. We first create a dm-linear device off the pmem
@@ -198,7 +202,7 @@ impl ErofsSnapshotter {
     async fn mount_chain_snapshot(
         &self,
         chain_id: &str,
-        parent: String,
+        parent: &str,
         labels: HashMap<String, String>,
         source: Option<OciLayerSource>,
     ) -> Result<(), tonic::Status> {
@@ -208,6 +212,7 @@ impl ErofsSnapshotter {
             .map_err(|err| tonic::Status::internal(err.to_string()))?
             .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
 
+        // !!! TODO !!! reuse dm-linear devices rather than creating new ones each time.
         let device = DmLinearDevice::create(&lease, &self.pmem_device)
             .map_err(|err| tonic::Status::internal(err.to_string()))?;
 
@@ -224,7 +229,7 @@ impl ErofsSnapshotter {
             SnapshotRecord {
                 kind: SnapshotKind::Committed,
                 name: chain_id.to_owned(),
-                parent,
+                parent: parent.to_string(),
                 labels,
                 created_at: now,
                 updated_at: now,
@@ -252,11 +257,6 @@ impl ErofsSnapshotter {
                 }
             })
             .collect()
-    }
-
-    fn snapshot_dir(&self, key: &str) -> PathBuf {
-        let dir_name = Self::sanitize_dir_name(&key);
-        self.root.join("snapshots").join(dir_name)
     }
 }
 
@@ -318,19 +318,58 @@ impl Snapshotter for ErofsSnapshotter {
             _ => None,
         };
 
+        // !!! TODO !!! multiple concurrent pulls on the same microVM could ask for the same base
+        // layer, which could leak devices here. We should coalesce requests here.
         if let Some(target_ref) = snapshot_ref {
             // Containerd sets containerd.io/snapshot.ref during image pull. Returning AlreadyExists
             // after committing the remote layer tells containerd to skip downloading/unpacking it.
             // https://containerd.io/docs/2.1/remote-snapshotter/#snapshotter-apis-for-querying-remote-snapshots
-            let already_committed = self.snapshots.lock().unwrap().contains_key(target_ref);
-            if !already_committed {
-                // !!! TODO !!! don't propagate here - if we see NotFound, we should return Ok(vec![mount]) so that
-                // containerd knows to download+unpack the layer on the guest.
-                self.mount_chain_snapshot(target_ref, parent, labels.clone(), source)
-                    .await?;
+            if self.snapshots.lock().unwrap().contains_key(target_ref) {
+                return Err(tonic::Status::already_exists(target_ref));
             }
 
-            return Err(tonic::Status::already_exists(target_ref));
+            // Check if other microVMs on the machine have hit this chain.
+            let res = self
+                .mount_chain_snapshot(target_ref, &parent, labels.clone(), source)
+                .await;
+
+            match res {
+                // We acquired a new lease from the host cache.
+                Ok(_) => return Err(tonic::Status::already_exists(target_ref)),
+
+                Err(e) if e.code() == tonic::Code::NotFound => {
+                    // NotFound means that the host can't cache the image. The guest side
+                    // containerd should still start the container, we just won't have the chain in
+                    // the host cache.
+                    let mount_info = self
+                        .create_mount(&key, &parent)
+                        .map_err(|e| tonic::Status::internal(e.to_string()))?;
+
+                    let now = SystemTime::now();
+                    self.snapshots.lock().unwrap().insert(
+                        key.clone(),
+                        SnapshotRecord {
+                            kind: SnapshotKind::Active,
+                            name: key,
+                            parent,
+                            labels,
+                            created_at: now,
+                            updated_at: now,
+                            snapshot_dir: Some(mount_info.snapshot_dir),
+                            lowerdir: mount_info.lowerdir.clone(),
+                            mount: Some(mount_info.mount.clone()),
+                            lease_id: None,
+                            device: None,
+                        },
+                    );
+
+                    // containerd will pull and unpack the requested image into this mount.
+                    return Ok(vec![mount_info.mount]);
+                }
+
+                // Propagate other errors down to containerd.
+                Err(e) => return Err(e),
+            }
         }
 
         if parent.is_empty() {
@@ -341,11 +380,9 @@ impl Snapshotter for ErofsSnapshotter {
             return Err(tonic::Status::already_exists(key));
         }
 
-        let lowerdirs = self.collect_lowerdirs(&parent)?;
-        let snap_dir = self.snapshot_dir(&key);
-        let mount = self
-            .build_overlay_mount(&snap_dir, &lowerdirs)
-            .map_err(|err| tonic::Status::internal(err.to_string()))?;
+        let mount_info = self
+            .create_mount(&key, &parent)
+            .map_err(|_| tonic::Status::internal("cannot create mount"))?;
 
         let now = SystemTime::now();
         self.snapshots.lock().unwrap().insert(
@@ -357,15 +394,15 @@ impl Snapshotter for ErofsSnapshotter {
                 labels,
                 created_at: now,
                 updated_at: now,
-                snapshot_dir: Some(snap_dir),
-                lowerdir: lowerdirs[0].clone(),
-                mount: Some(mount.clone()),
+                snapshot_dir: Some(mount_info.snapshot_dir),
+                lowerdir: mount_info.lowerdir.clone(),
+                mount: Some(mount_info.mount.clone()),
                 lease_id: None,
                 device: None,
             },
         );
 
-        Ok(vec![mount])
+        Ok(vec![mount_info.mount])
     }
 
     async fn view(
@@ -499,6 +536,13 @@ impl Snapshotter for ErofsSnapshotter {
     }
 }
 
+struct MountInfo {
+    mount: Mount,
+    snapshot_dir: PathBuf,
+    /// The actual filesystem-based lowerdir of the mount.
+    lowerdir: PathBuf,
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -564,11 +608,8 @@ mod tests {
             .await
             .unwrap();
 
-        let miss = snapshotter
-            .request_chain("sha256:missing", None)
-            .await
-            .unwrap();
-        assert!(miss.is_none());
+        let miss = snapshotter.request_chain("sha256:missing", None).await;
+        assert!(miss.is_err());
 
         let hit = snapshotter
             .request_chain("sha256:base", None)
@@ -599,19 +640,39 @@ mod tests {
             .with_root(&root_dir.path);
 
         let lowerdir = root_dir.path.join("lower").join("els-vm-1-1");
-        let snap_dir = snapshotter.snapshot_dir("els-vm-1-1");
-        let mount = snapshotter
-            .build_overlay_mount(&snap_dir, &[lowerdir.clone()])
+        let now = SystemTime::now();
+        snapshotter.snapshots.lock().unwrap().insert(
+            "sha256:parent".into(),
+            SnapshotRecord {
+                kind: SnapshotKind::Committed,
+                name: "sha256:parent".into(),
+                parent: String::new(),
+                labels: HashMap::new(),
+                created_at: now,
+                updated_at: now,
+                snapshot_dir: None,
+                lowerdir: lowerdir.clone(),
+                mount: None,
+                lease_id: None,
+                device: None,
+            },
+        );
+
+        let mount_info = snapshotter
+            .create_mount("els-vm-1-1", "sha256:parent")
             .unwrap();
 
-        let expected_upper = root_dir.path.join("snapshots/els-vm-1-1/upper");
-        let expected_work = root_dir.path.join("snapshots/els-vm-1-1/work");
+        let expected_snap_dir = root_dir.path.join("snapshots/els-vm-1-1");
+        let expected_upper = expected_snap_dir.join("upper");
+        let expected_work = expected_snap_dir.join("work");
         assert!(expected_upper.is_dir());
         assert!(expected_work.is_dir());
-        assert_eq!(mount.r#type, "overlay");
-        assert_eq!(mount.source, "overlay");
+        assert_eq!(mount_info.snapshot_dir, expected_snap_dir);
+        assert_eq!(mount_info.lowerdir, lowerdir);
+        assert_eq!(mount_info.mount.r#type, "overlay");
+        assert_eq!(mount_info.mount.source, "overlay");
         assert_eq!(
-            mount.options,
+            mount_info.mount.options,
             vec![
                 format!("workdir={}", expected_work.display()),
                 format!("upperdir={}", expected_upper.display()),

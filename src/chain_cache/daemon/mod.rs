@@ -68,7 +68,9 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
         }
 
         let Some(source) = source else {
-            return Err(Status::not_found(chain_id));
+            return Err(Status::invalid_argument(
+                "chain ID is not found and no source provided",
+            ));
         };
 
         if !self.cache.should_admit(

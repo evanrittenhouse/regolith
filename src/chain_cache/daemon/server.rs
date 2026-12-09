@@ -157,7 +157,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(miss.code(), tonic::Code::NotFound);
+        assert_eq!(miss.code(), tonic::Code::InvalidArgument);
 
         let lease: crate::snapshotter::ChainLease = client
             .acquire_chain_lease(AcquireChainLeaseRequest {

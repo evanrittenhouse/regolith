@@ -123,6 +123,7 @@ impl ChainFetcher for OciFetcher {
             .map_err(|err| Error::Io(io::Error::other(format!("OCI auth failed: {err}"))))?;
 
         {
+            // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
             let mut out = tokio::fs::File::create(&blob_path).await?;
             self.client
                 .pull_blob(&reference, source.layer_digest.as_str(), &mut out)

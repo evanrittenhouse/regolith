@@ -324,6 +324,8 @@ impl Snapshotter for ErofsSnapshotter {
             // https://containerd.io/docs/2.1/remote-snapshotter/#snapshotter-apis-for-querying-remote-snapshots
             let already_committed = self.snapshots.lock().unwrap().contains_key(target_ref);
             if !already_committed {
+                // !!! TODO !!! don't propagate here - if we see NotFound, we should return Ok(vec![mount]) so that
+                // containerd knows to download+unpack the layer on the guest.
                 self.mount_chain_snapshot(target_ref, parent, labels.clone(), source)
                     .await?;
             }

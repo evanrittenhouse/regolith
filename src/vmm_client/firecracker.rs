@@ -11,11 +11,11 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::net::UnixStream;
 
+use super::vsock::VsockDevice;
 use crate::chain_cache::ChainFetcher;
 use crate::chain_cache::daemon::{CachePolicy, HostDaemon, VmControlServer};
 use crate::chain_cache::pmem::SharedPmem;
 use crate::error::Error;
-use super::vsock::VsockDevice;
 
 /// Async client that configures shared `virtio-pmem` and control-plane `virtio-vsock` devices
 /// on a Firecracker microVM over its API socket.
@@ -132,7 +132,7 @@ mod tests {
 
     use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
     use crate::snapshotter::proto::{
-        ControlPlaneClient, ControlRequest, ControlResponse, OciLayerSource,
+        AcquireChainLeaseRequest, ControlPlaneClient, OciLayerSource,
     };
 
     struct TempSocket {
@@ -350,26 +350,23 @@ mod tests {
             })
         );
 
-        let ctrl_task = tokio::spawn(async move { ctrl_server.accept_one().await.unwrap() });
+        let ctrl_task = tokio::spawn(async move { ctrl_server.run().await.unwrap() });
         let mut guest = ControlPlaneClient::connect(&control_sock.path)
             .await
             .unwrap();
-        let resp = guest
-            .send(&ControlRequest::AcquireChainLease {
+        let lease = guest
+            .acquire_chain_lease(AcquireChainLeaseRequest {
                 chain_id: "sha256:base".into(),
                 source: None,
             })
             .await
+            .unwrap()
+            .lease
             .unwrap();
-        match resp {
-            ControlResponse::Acquired(lease) => {
-                assert_eq!(lease.lease_id, "vm-1-1");
-                assert_eq!(lease.chain_id, "sha256:base");
-            }
-            other => panic!("expected Acquired, got {other:?}"),
-        }
+        assert_eq!(lease.lease_id, "vm-1-1");
+        assert_eq!(lease.chain_id, "sha256:base");
         drop(guest);
-        ctrl_task.await.unwrap();
+        ctrl_task.abort();
     }
 
     #[tokio::test]

@@ -1,13 +1,18 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
+use tokio_stream::wrappers::UnixListenerStream;
+use tonic::transport::Server;
+use tonic::{Request, Response, Status};
 
 use super::{CachePolicy, HostDaemon, SecondTouchLru};
 use crate::chain_cache::ChainFetcher;
 use crate::error::Error;
+use crate::snapshotter::proto::pb::control_plane_server::{ControlPlane, ControlPlaneServer};
 use crate::snapshotter::proto::{
-    ControlRequest, ControlResponse, ControlTransport, read_line_frame, write_all,
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ReleaseChainLeaseRequest,
+    ReleaseChainLeaseResponse,
 };
 
 /// Socket wrapper around the core daemon. Each VM has its own host-side UDS, so the struct must be
@@ -33,47 +38,51 @@ impl<F: ChainFetcher, C: CachePolicy> VmControlServer<F, C> {
         })
     }
 
-    pub async fn accept_one(&self) -> Result<(), Error> {
-        let (stream, _) = self.listener.accept().await?;
+    pub async fn run(self) -> Result<(), Error> {
+        let service = VmControlService {
+            vm_id: self.vm_id,
+            daemon: self.daemon,
+        };
 
-        serve_connection(stream, Arc::clone(&self.vm_id), Arc::clone(&self.daemon)).await
-    }
+        Server::builder()
+            .add_service(ControlPlaneServer::new(service))
+            .serve_with_incoming(UnixListenerStream::new(self.listener))
+            .await?;
 
-    pub async fn run(&self) -> Result<(), Error> {
-        loop {
-            let (stream, _) = self.listener.accept().await?;
-            let vm_id = Arc::clone(&self.vm_id);
-            let daemon = Arc::clone(&self.daemon);
-
-            tokio::spawn(async move {
-                let _ = serve_connection(stream, vm_id, daemon).await;
-            });
-        }
+        Ok(())
     }
 }
 
-async fn serve_connection<F: ChainFetcher, C: CachePolicy>(
-    stream: UnixStream,
+struct VmControlService<F, C> {
     vm_id: Arc<str>,
     daemon: Arc<HostDaemon<F, C>>,
-) -> Result<(), Error> {
-    let transport = ControlTransport::Unix(stream);
-    let mut read_buf = Vec::new();
+}
 
-    while let Some(line) = read_line_frame(&transport, &mut read_buf).await? {
-        let response = match serde_json::from_slice::<ControlRequest>(&line) {
-            Ok(request) => daemon.handle(&vm_id, request).await,
-            Err(err) => ControlResponse::Error {
-                message: format!("invalid control request: {err}"),
-            },
-        };
+#[tonic::async_trait]
+impl<F: ChainFetcher, C: CachePolicy> ControlPlane for VmControlService<F, C> {
+    async fn acquire_chain_lease(
+        &self,
+        request: Request<AcquireChainLeaseRequest>,
+    ) -> Result<Response<AcquireChainLeaseResponse>, Status> {
+        let resp = self
+            .daemon
+            .acquire_chain_lease(&self.vm_id, request.into_inner())
+            .await?;
 
-        let mut payload = serde_json::to_vec(&response)?;
-        payload.push(b'\n');
-        write_all(&transport, &payload).await?;
+        Ok(Response::new(resp))
     }
 
-    Ok(())
+    async fn release_chain_lease(
+        &self,
+        request: Request<ReleaseChainLeaseRequest>,
+    ) -> Result<Response<ReleaseChainLeaseResponse>, Status> {
+        let resp = self
+            .daemon
+            .release_chain_lease(&self.vm_id, request.into_inner())
+            .await?;
+
+        Ok(Response::new(resp))
+    }
 }
 
 #[cfg(test)]
@@ -137,35 +146,29 @@ mod tests {
 
         let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let server = VmControlServer::bind("vm-42", &sock.path, daemon).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let mut client = ControlPlaneClient::connect(&sock.path).await.unwrap();
 
         let miss = client
-            .send(&ControlRequest::AcquireChainLease {
+            .acquire_chain_lease(AcquireChainLeaseRequest {
                 chain_id: "sha256:missing".into(),
                 source: None,
             })
             .await
-            .unwrap();
-        assert_eq!(
-            miss,
-            ControlResponse::NotFound {
-                chain_id: "sha256:missing".into()
-            }
-        );
+            .unwrap_err();
+        assert_eq!(miss.code(), tonic::Code::NotFound);
 
-        let acquired = client
-            .send(&ControlRequest::AcquireChainLease {
+        let lease: crate::snapshotter::ChainLease = client
+            .acquire_chain_lease(AcquireChainLeaseRequest {
                 chain_id: "sha256:base-layer".into(),
                 source: None,
             })
             .await
-            .unwrap();
-        let lease = match acquired {
-            ControlResponse::Acquired(lease) => lease,
-            other => panic!("expected Acquired, got {other:?}"),
-        };
+            .unwrap()
+            .lease
+            .unwrap()
+            .into();
         assert_eq!(lease.lease_id, "vm-42-1");
         assert_eq!(lease.chain_id, "sha256:base-layer");
         assert_eq!(
@@ -177,15 +180,14 @@ mod tests {
             }]
         );
 
-        let released = client
-            .send(&ControlRequest::ReleaseChainLease {
+        client
+            .release_chain_lease(ReleaseChainLeaseRequest {
                 lease_id: lease.lease_id,
             })
             .await
             .unwrap();
-        assert_eq!(released, ControlResponse::Released);
 
         drop(client);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 }

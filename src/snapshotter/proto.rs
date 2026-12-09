@@ -1,13 +1,24 @@
 //! Control-plane logic that the guest-side Snapshotter uses to communicate with the host-side daemon.
 
 use std::ffi::OsString;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
+use tonic::Status;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tower::service_fn;
 
 use crate::error::Error;
+
+pub mod pb {
+    tonic::include_proto!("erofs.control.v1");
+}
+
+pub use pb::{
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, OciLayerSource, ReleaseChainLeaseRequest,
+    ReleaseChainLeaseResponse,
+};
 
 /// Standard Linux block-device sector size used by `dm-linear` tables.
 pub const SECTOR_SIZE: u64 = 512;
@@ -17,8 +28,6 @@ pub const DAX_ALIGN_BYTES: u64 = 4096;
 
 /// Minimum alignment in 512-byte sectors required for `dm-linear` FS-DAX mappings.
 pub const DAX_ALIGN_SECTORS: u64 = DAX_ALIGN_BYTES / SECTOR_SIZE;
-
-const MAX_FRAME_BYTES: usize = 64 * 1024;
 
 /// A single `dm-linear` segment mapping a logical sector range onto the shared `pmem` pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +64,7 @@ impl LinearSegment {
         {
             return Err(Error::InvalidLease("segment sector range overflow".into()));
         }
+
         Ok(())
     }
 
@@ -67,6 +77,26 @@ impl LinearSegment {
             backing_device,
             self.physical_start_sector
         )
+    }
+}
+
+impl From<LinearSegment> for pb::LinearSegment {
+    fn from(seg: LinearSegment) -> Self {
+        Self {
+            logical_start_sector: seg.logical_start_sector,
+            sector_count: seg.sector_count,
+            physical_start_sector: seg.physical_start_sector,
+        }
+    }
+}
+
+impl From<pb::LinearSegment> for LinearSegment {
+    fn from(seg: pb::LinearSegment) -> Self {
+        Self {
+            logical_start_sector: seg.logical_start_sector,
+            sector_count: seg.sector_count,
+            physical_start_sector: seg.physical_start_sector,
+        }
     }
 }
 
@@ -132,135 +162,99 @@ impl ChainLease {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OciLayerSource {
-    pub image_ref: String,
-    pub layer_digest: String,
+impl From<ChainLease> for pb::ChainLease {
+    fn from(lease: ChainLease) -> Self {
+        Self {
+            lease_id: lease.lease_id,
+            chain_id: lease.chain_id,
+            size_bytes: lease.size_bytes,
+            segments: lease.segments.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
-/// Guest-to-host control-plane request sent over Firecracker vsock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ControlRequest {
-    /// Requests a read-only `pmem` lease and `dm-linear` table for `chain_id`.
-    AcquireChainLease {
-        // TODO: is there a way to consolidate chain_id and source?
-        chain_id: String,
-        /// OCI references used on a cold-cache miss, since registries cannot be queried by `chain_id`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<OciLayerSource>,
-    },
-    /// Releases a previously acquired lease so the host can reclaim its slabs once unreferenced.
-    ReleaseChainLease { lease_id: String },
+impl From<pb::ChainLease> for ChainLease {
+    fn from(lease: pb::ChainLease) -> Self {
+        Self {
+            lease_id: lease.lease_id,
+            chain_id: lease.chain_id,
+            size_bytes: lease.size_bytes,
+            segments: lease.segments.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
-/// Host-to-guest control-plane response sent over Firecracker vsock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ControlResponse {
-    /// Lease granted; guest can construct the `dm-linear` device and mount EROFS with DAX.
-    Acquired(ChainLease),
-    /// Lease released.
-    Released,
-    /// The requested `chain_id` is not available in the host `pmem` pool.
-    NotFound { chain_id: String },
-    /// The request failed on the host.
-    Error { message: String },
-}
-
-/// Returns the Firecracker host-side Unix socket path (`{vsock_uds}_{port}`) for guest-initiated
-/// vsock connections to `port`.
+/// Computes the Firecracker host-side Unix socket path (`{vsock_uds}_{port}`) for guest-initiated
+/// vsock connections to host CID 2 on `port`.
 pub fn vsock_host_socket_path(vsock_uds: impl AsRef<Path>, port: u32) -> PathBuf {
-    let mut os: OsString = vsock_uds.as_ref().as_os_str().to_os_string();
+    let mut os = OsString::from(vsock_uds.as_ref().as_os_str());
     os.push(format!("_{port}"));
+
     PathBuf::from(os)
 }
 
-/// Async client for sending control-plane requests to the host daemon.
+/// Async gRPC client for sending control-plane requests to the host daemon.
 ///
-/// Use [`ControlClient::connect_vsock`] inside a Linux Firecracker microVM to connect to the host
-/// over `AF_VSOCK` (CID 2), or [`ControlClient::connect`] to connect directly to a Unix socket.
+/// Use [`ControlPlaneClient::connect_vsock`] inside a Linux Firecracker microVM to connect to the
+/// host (CID 2) over `AF_VSOCK`, or [`ControlPlaneClient::connect`] for a Unix domain socket.
+#[derive(Clone)]
 pub struct ControlPlaneClient {
-    transport: ControlTransport,
-    read_buf: Vec<u8>,
-}
-
-pub(crate) enum ControlTransport {
-    Unix(UnixStream),
-    #[cfg(target_os = "linux")]
-    Vsock(vsock_transport::VsockStream),
-}
-
-impl ControlTransport {
-    async fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, io::Error> {
-        match self {
-            Self::Unix(stream) => loop {
-                stream.readable().await?;
-                match stream.try_read(buf) {
-                    Ok(n) => return Ok(n),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) => return Err(err),
-                }
-            },
-            #[cfg(target_os = "linux")]
-            Self::Vsock(stream) => stream.read_chunk(buf).await,
-        }
-    }
-
-    async fn write_chunk(&self, buf: &[u8]) -> Result<usize, io::Error> {
-        match self {
-            Self::Unix(stream) => loop {
-                stream.writable().await?;
-                match stream.try_write(buf) {
-                    Ok(n) => return Ok(n),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(err) => return Err(err),
-                }
-            },
-            #[cfg(target_os = "linux")]
-            Self::Vsock(stream) => stream.write_chunk(buf).await,
-        }
-    }
+    inner: pb::control_plane_client::ControlPlaneClient<Channel>,
 }
 
 impl ControlPlaneClient {
-    /// Connects to a host-side control-plane Unix domain socket.
+    /// Connects to a host-side control-plane Unix domain socket over gRPC.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, Error> {
-        let stream = UnixStream::connect(socket_path).await?;
+        let path = socket_path.as_ref().to_path_buf();
+        let channel = Endpoint::try_from("http://[::]:50051")?
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let path = path.clone();
+                async move { UnixStream::connect(path).await }
+            }))
+            .await?;
+
         Ok(Self {
-            transport: ControlTransport::Unix(stream),
-            read_buf: Vec::new(),
+            inner: pb::control_plane_client::ControlPlaneClient::new(channel),
         })
     }
 
-    /// Connects from inside a Linux guest microVM to the host control plane over `AF_VSOCK`
-    /// (`VMADDR_CID_HOST = 2`) on `port`.
+    /// Connects from inside a Linux Firecracker microVM to the host (`VMADDR_CID_HOST = 2`)
+    /// on `port` via `AF_VSOCK` over gRPC.
     #[cfg(target_os = "linux")]
     pub async fn connect_vsock(port: u32) -> Result<Self, Error> {
         Self::connect_vsock_cid(libc::VMADDR_CID_HOST, port).await
     }
 
-    /// Connects over Linux `AF_VSOCK` to an explicit `(cid, port)` pair.
+    /// Connects to an arbitrary vsock `cid` and `port` on Linux over gRPC.
     #[cfg(target_os = "linux")]
     pub async fn connect_vsock_cid(cid: u32, port: u32) -> Result<Self, Error> {
-        let stream = vsock_transport::VsockStream::connect(cid, port).await?;
+        let channel = Endpoint::try_from("http://[::]:50051")?
+            .connect_with_connector(service_fn(move |_: Uri| async move {
+                vsock_transport::VsockStream::connect(cid, port).await
+            }))
+            .await?;
 
         Ok(Self {
-            transport: ControlTransport::Vsock(stream),
-            read_buf: Vec::new(),
+            inner: pb::control_plane_client::ControlPlaneClient::new(channel),
         })
     }
 
-    pub async fn send(&mut self, request: &ControlRequest) -> Result<ControlResponse, Error> {
-        let mut payload = serde_json::to_vec(request)?;
-        payload.push(b'\n');
-        write_all(&self.transport, &payload).await?;
+    pub async fn acquire_chain_lease(
+        &mut self,
+        request: AcquireChainLeaseRequest,
+    ) -> Result<AcquireChainLeaseResponse, Status> {
+        let resp = self.inner.acquire_chain_lease(request).await?;
 
-        let line = read_line_frame(&self.transport, &mut self.read_buf)
-            .await?
-            .ok_or(Error::UnexpectedEof)?;
+        Ok(resp.into_inner())
+    }
 
-        Ok(serde_json::from_slice(&line)?)
+    pub async fn release_chain_lease(
+        &mut self,
+        request: ReleaseChainLeaseRequest,
+    ) -> Result<ReleaseChainLeaseResponse, Status> {
+        let resp = self.inner.release_chain_lease(request).await?;
+
+        Ok(resp.into_inner())
     }
 }
 
@@ -268,15 +262,16 @@ impl ControlPlaneClient {
 mod vsock_transport {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, ready};
 
     use tokio::io::unix::AsyncFd;
-
-    use crate::error::Error;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     pub(super) struct VsockStream(AsyncFd<OwnedFd>);
 
     impl VsockStream {
-        pub(super) async fn connect(cid: u32, port: u32) -> Result<Self, Error> {
+        pub(super) async fn connect(cid: u32, port: u32) -> io::Result<Self> {
             let raw_fd = unsafe {
                 libc::socket(
                     libc::AF_VSOCK,
@@ -285,7 +280,7 @@ mod vsock_transport {
                 )
             };
             if raw_fd < 0 {
-                return Err(Error::Io(io::Error::last_os_error()));
+                return Err(io::Error::last_os_error());
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
@@ -308,7 +303,7 @@ mod vsock_transport {
 
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EINPROGRESS) {
-                return Err(Error::Io(err));
+                return Err(err);
             }
 
             let async_fd = AsyncFd::new(fd)?;
@@ -326,24 +321,31 @@ mod vsock_transport {
                 )
             };
             if opt_ret < 0 {
-                return Err(Error::Io(io::Error::last_os_error()));
+                return Err(io::Error::last_os_error());
             }
             if so_err != 0 {
-                return Err(Error::Io(io::Error::from_raw_os_error(so_err)));
+                return Err(io::Error::from_raw_os_error(so_err));
             }
 
             Ok(Self(async_fd))
         }
+    }
 
-        pub(super) async fn read_chunk(&self, buf: &mut [u8]) -> Result<usize, io::Error> {
+    impl AsyncRead for VsockStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
             loop {
-                let mut guard = self.0.readable().await?;
+                let mut guard = ready!(self.0.poll_read_ready(cx))?;
+                let unfilled = buf.initialize_unfilled();
                 match guard.try_io(|inner| {
                     let n = unsafe {
                         libc::read(
                             inner.get_ref().as_raw_fd(),
-                            buf.as_mut_ptr().cast::<libc::c_void>(),
-                            buf.len(),
+                            unfilled.as_mut_ptr().cast::<libc::c_void>(),
+                            unfilled.len(),
                         )
                     };
                     if n < 0 {
@@ -352,15 +354,25 @@ mod vsock_transport {
                         Ok(n as usize)
                     }
                 }) {
-                    Ok(result) => return result,
+                    Ok(Ok(n)) => {
+                        buf.advance(n);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Ok(Err(err)) => return Poll::Ready(Err(err)),
                     Err(_would_block) => continue,
                 }
             }
         }
+    }
 
-        pub(super) async fn write_chunk(&self, buf: &[u8]) -> Result<usize, io::Error> {
+    impl AsyncWrite for VsockStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
             loop {
-                let mut guard = self.0.writable().await?;
+                let mut guard = ready!(self.0.poll_write_ready(cx))?;
                 match guard.try_io(|inner| {
                     let n = unsafe {
                         libc::send(
@@ -376,63 +388,28 @@ mod vsock_transport {
                         Ok(n as usize)
                     }
                 }) {
-                    Ok(result) => return result,
+                    Ok(result) => return Poll::Ready(result),
                     Err(_would_block) => continue,
                 }
             }
         }
-    }
-}
 
-pub(crate) async fn read_line_frame(
-    transport: &ControlTransport,
-    buf: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, Error> {
-    let mut tmp = [0u8; 4096];
-    loop {
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line = buf.drain(..=pos).collect::<Vec<u8>>();
-            return Ok(Some(line[..line.len() - 1].to_vec()));
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
 
-        if buf.len() >= MAX_FRAME_BYTES {
-            return Err(Error::FrameTooLarge {
-                max_bytes: MAX_FRAME_BYTES,
-            });
-        }
-
-        match transport.read_chunk(&mut tmp).await? {
-            0 => {
-                if buf.is_empty() {
-                    return Ok(None);
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let ret = unsafe { libc::shutdown(self.0.get_ref().as_raw_fd(), libc::SHUT_WR) };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOTCONN) {
+                    return Poll::Ready(Err(err));
                 }
-                return Err(Error::UnexpectedEof);
             }
-            n => {
-                if buf.len() + n > MAX_FRAME_BYTES {
-                    return Err(Error::FrameTooLarge {
-                        max_bytes: MAX_FRAME_BYTES,
-                    });
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-        }
-    }
-}
 
-pub(crate) async fn write_all(transport: &ControlTransport, mut data: &[u8]) -> Result<(), Error> {
-    while !data.is_empty() {
-        match transport.write_chunk(data).await? {
-            0 => {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write control frame",
-                )));
-            }
-            n => data = &data[n..],
+            Poll::Ready(Ok(()))
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

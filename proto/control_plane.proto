@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package erofs.control.v1;
+
+service ControlPlane {
+  rpc AcquireChainLease(AcquireChainLeaseRequest) returns (AcquireChainLeaseResponse);
+  rpc ReleaseChainLease(ReleaseChainLeaseRequest) returns (ReleaseChainLeaseResponse);
+}
+
+message OciLayerSource {
+  string image_ref = 1;
+  string layer_digest = 2;
+}
+
+message LinearSegment {
+  uint64 logical_start_sector = 1;
+  uint64 sector_count = 2;
+  uint64 physical_start_sector = 3;
+}
+
+message ChainLease {
+  string lease_id = 1;
+  string chain_id = 2;
+  uint64 size_bytes = 3;
+  repeated LinearSegment segments = 4;
+}
+
+message AcquireChainLeaseRequest {
+  string chain_id = 1;
+  optional OciLayerSource source = 2;
+}
+
+message AcquireChainLeaseResponse {
+  ChainLease lease = 1;
+}
+
+message ReleaseChainLeaseRequest {
+  string lease_id = 1;
+}
+
+message ReleaseChainLeaseResponse {}

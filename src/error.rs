@@ -60,4 +60,12 @@ pub enum Error {
     /// A chain insertion or lease operation was given invalid arguments.
     #[error("invalid chain operation: {0}")]
     InvalidChain(String),
+
+    /// gRPC transport error on the control-plane connection.
+    #[error("control-plane gRPC transport error: {0}")]
+    GrpcTransport(#[from] tonic::transport::Error),
+
+    /// gRPC RPC error returned by the control-plane server.
+    #[error("control-plane gRPC status: {0}")]
+    GrpcStatus(#[from] tonic::Status),
 }

@@ -10,9 +10,14 @@ pub use settings::{DaemonSettings, MkfsErofsImageMethod};
 
 use std::sync::Arc;
 
+use tonic::Status;
+
 use super::pmem::PmemPool;
 use crate::error::Error;
-use crate::snapshotter::{ControlRequest, ControlResponse};
+use crate::snapshotter::{
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ReleaseChainLeaseRequest,
+    ReleaseChainLeaseResponse,
+};
 
 pub struct HostDaemon<F, C = SecondTouchLru> {
     /// Backing shmem pool which stores the EROFS images.
@@ -47,64 +52,67 @@ impl<F, C> HostDaemon<F, C> {
 }
 
 impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
-    pub async fn handle(&self, vm_id: &str, request: ControlRequest) -> ControlResponse {
-        match request {
-            ControlRequest::AcquireChainLease { chain_id, source } => {
-                if let Some(lease) = self.pool.acquire_lease(vm_id, &chain_id) {
-                    self.cache.record_access(&chain_id);
+    pub async fn acquire_chain_lease(
+        &self,
+        vm_id: &str,
+        request: AcquireChainLeaseRequest,
+    ) -> Result<AcquireChainLeaseResponse, Status> {
+        let AcquireChainLeaseRequest { chain_id, source } = request;
 
-                    return ControlResponse::Acquired(lease);
-                }
+        if let Some(lease) = self.pool.acquire_lease(vm_id, &chain_id) {
+            self.cache.record_access(&chain_id);
 
-                let Some(source) = source else {
-                    return ControlResponse::NotFound { chain_id };
-                };
-
-                if !self.cache.should_admit(
-                    &chain_id,
-                    self.pool.free_slab_count(),
-                    self.pool.total_slab_count(),
-                ) {
-                    return ControlResponse::NotFound { chain_id };
-                }
-
-                let erofs_path = match self.fetcher.fetch(&source).await {
-                    Ok(Some(path)) => path,
-                    Ok(None) => return ControlResponse::NotFound { chain_id },
-                    Err(err) => {
-                        return ControlResponse::Error {
-                            message: err.to_string(),
-                        };
-                    }
-                };
-
-                if let Err(err) = self.insert_with_eviction(&chain_id, &erofs_path) {
-                    if matches!(err, Error::PoolExhausted { .. }) {
-                        return ControlResponse::NotFound { chain_id };
-                    }
-
-                    return ControlResponse::Error {
-                        message: err.to_string(),
-                    };
-                }
-
-                self.cache.record_access(&chain_id);
-
-                match self.pool.acquire_lease(vm_id, &chain_id) {
-                    Some(lease) => ControlResponse::Acquired(lease),
-                    None => ControlResponse::NotFound { chain_id },
-                }
-            }
-
-            ControlRequest::ReleaseChainLease { lease_id } => {
-                match self.pool.release_lease(vm_id, &lease_id) {
-                    Ok(()) => ControlResponse::Released,
-                    Err(err) => ControlResponse::Error {
-                        message: err.to_string(),
-                    },
-                }
-            }
+            return Ok(AcquireChainLeaseResponse {
+                lease: Some(lease.into()),
+            });
         }
+
+        let Some(source) = source else {
+            return Err(Status::not_found(chain_id));
+        };
+
+        if !self.cache.should_admit(
+            &chain_id,
+            self.pool.free_slab_count(),
+            self.pool.total_slab_count(),
+        ) {
+            return Err(Status::not_found(chain_id));
+        }
+
+        let erofs_path = match self.fetcher.fetch(&source).await {
+            Ok(Some(path)) => path,
+            Ok(None) => return Err(Status::not_found(chain_id)),
+            Err(err) => return Err(Status::internal(err.to_string())),
+        };
+
+        if let Err(err) = self.insert_with_eviction(&chain_id, &erofs_path) {
+            if matches!(err, Error::PoolExhausted { .. }) {
+                return Err(Status::not_found(chain_id));
+            }
+
+            return Err(Status::internal(err.to_string()));
+        }
+
+        self.cache.record_access(&chain_id);
+
+        match self.pool.acquire_lease(vm_id, &chain_id) {
+            Some(lease) => Ok(AcquireChainLeaseResponse {
+                lease: Some(lease.into()),
+            }),
+            None => Err(Status::not_found(chain_id)),
+        }
+    }
+
+    pub async fn release_chain_lease(
+        &self,
+        vm_id: &str,
+        request: ReleaseChainLeaseRequest,
+    ) -> Result<ReleaseChainLeaseResponse, Status> {
+        self.pool
+            .release_lease(vm_id, &request.lease_id)
+            .map_err(|err| Status::internal(err.to_string()))?;
+
+        Ok(ReleaseChainLeaseResponse {})
     }
 
     fn insert_with_eviction(
@@ -214,7 +222,7 @@ mod tests {
         ));
 
         let server = VmControlServer::bind("vm-1", &sock_file.path, Arc::clone(&daemon)).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
             .await
@@ -256,7 +264,7 @@ mod tests {
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 2);
 
         drop(snapshotter);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -292,77 +300,69 @@ mod tests {
         };
 
         // Pool is 100% free (>= 50% watermark): both A and B admit on first touch.
-        let lease_a = match daemon
-            .handle(
+        let lease_a = daemon
+            .acquire_chain_lease(
                 "vm-1",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-a".into(),
                     source: src("d-a"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(lease) => lease,
-            other => panic!("expected Acquired for c-a, got {other:?}"),
-        };
+            .unwrap()
+            .lease
+            .unwrap();
 
-        let _lease_b = match daemon
-            .handle(
+        let _lease_b = daemon
+            .acquire_chain_lease(
                 "vm-1",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-b".into(),
                     source: src("d-b"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(lease) => lease,
-            other => panic!("expected Acquired for c-b, got {other:?}"),
-        };
+            .unwrap()
+            .lease
+            .unwrap();
 
         // Release A so A is unleased (and oldest), while B remains leased.
-        assert_eq!(
-            daemon
-                .handle(
-                    "vm-1",
-                    ControlRequest::ReleaseChainLease {
-                        lease_id: lease_a.lease_id,
-                    },
-                )
-                .await,
-            ControlResponse::Released
-        );
+        daemon
+            .release_chain_lease(
+                "vm-1",
+                ReleaseChainLeaseRequest {
+                    lease_id: lease_a.lease_id,
+                },
+            )
+            .await
+            .unwrap();
 
         // Pool is 0% free (< 50% watermark): first request for C is rejected (guest falls back).
-        assert_eq!(
-            daemon
-                .handle(
-                    "vm-2",
-                    ControlRequest::AcquireChainLease {
-                        chain_id: "c-c".into(),
-                        source: src("d-c"),
-                    },
-                )
-                .await,
-            ControlResponse::NotFound {
-                chain_id: "c-c".into()
-            }
-        );
-
-        // Second request for C admits it by evicting unleased LRU chain A (leaving leased B intact).
-        let lease_c = match daemon
-            .handle(
+        let rejected = daemon
+            .acquire_chain_lease(
                 "vm-2",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-c".into(),
                     source: src("d-c"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(lease) => lease,
-            other => panic!("expected Acquired for c-c on 2nd touch, got {other:?}"),
-        };
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::NotFound);
+
+        // Second request for C admits it by evicting unleased LRU chain A (leaving leased B intact).
+        let lease_c = daemon
+            .acquire_chain_lease(
+                "vm-2",
+                AcquireChainLeaseRequest {
+                    chain_id: "c-c".into(),
+                    source: src("d-c"),
+                },
+            )
+            .await
+            .unwrap()
+            .lease
+            .unwrap();
         assert_eq!(lease_c.chain_id, "c-c");
         assert!(pool.acquire_lease("vm-3", "c-a").is_none());
         assert!(pool.acquire_lease("vm-3", "c-b").is_some());
@@ -397,34 +397,29 @@ mod tests {
             })
         };
 
-        assert!(matches!(
-            daemon
-                .handle(
-                    "vm-1",
-                    ControlRequest::AcquireChainLease {
-                        chain_id: "c-a".into(),
-                        source: src("d-a"),
-                    },
-                )
-                .await,
-            ControlResponse::Acquired(_)
-        ));
+        daemon
+            .acquire_chain_lease(
+                "vm-1",
+                AcquireChainLeaseRequest {
+                    chain_id: "c-a".into(),
+                    source: src("d-a"),
+                },
+            )
+            .await
+            .unwrap();
 
         // Pool is full and c-a is actively leased: c-b must fall back without evicting c-a.
-        assert_eq!(
-            daemon
-                .handle(
-                    "vm-2",
-                    ControlRequest::AcquireChainLease {
-                        chain_id: "c-b".into(),
-                        source: src("d-b"),
-                    },
-                )
-                .await,
-            ControlResponse::NotFound {
-                chain_id: "c-b".into()
-            }
-        );
+        let rejected = daemon
+            .acquire_chain_lease(
+                "vm-2",
+                AcquireChainLeaseRequest {
+                    chain_id: "c-b".into(),
+                    source: src("d-b"),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::NotFound);
         assert!(pool.acquire_lease("vm-3", "c-a").is_some());
     }
 
@@ -463,82 +458,69 @@ mod tests {
             })
         };
 
-        let lease_a = match daemon
-            .handle(
+        let lease_a = daemon
+            .acquire_chain_lease(
                 "vm-1",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-a".into(),
                     source: src("d-a"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(l) => l,
-            other => panic!("expected Acquired, got {other:?}"),
-        };
-        let lease_b = match daemon
-            .handle(
+            .unwrap();
+        let lease_b = daemon
+            .acquire_chain_lease(
                 "vm-1",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-b".into(),
                     source: src("d-b"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(l) => l,
-            other => panic!("expected Acquired, got {other:?}"),
-        };
+            .unwrap();
 
         // Hit c-a again so c-b becomes the LRU victim, then release all leases.
-        let lease_a2 = match daemon
-            .handle(
+        let lease_a2 = daemon
+            .acquire_chain_lease(
                 "vm-2",
-                ControlRequest::AcquireChainLease {
+                AcquireChainLeaseRequest {
                     chain_id: "c-a".into(),
                     source: src("d-a"),
                 },
             )
             .await
-        {
-            ControlResponse::Acquired(l) => l,
-            other => panic!("expected Acquired, got {other:?}"),
-        };
+            .unwrap();
         assert_eq!(daemon.release_vm("vm-1"), 2);
         assert_eq!(daemon.release_vm("vm-2"), 1);
         let _ = (lease_a, lease_b, lease_a2);
 
         // Inserting c-c must evict c-b (LRU) while keeping c-a.
-        assert!(matches!(
-            daemon
-                .handle(
-                    "vm-3",
-                    ControlRequest::AcquireChainLease {
-                        chain_id: "c-c".into(),
-                        source: src("d-c"),
-                    },
-                )
-                .await,
-            ControlResponse::Acquired(_)
-        ));
+        daemon
+            .acquire_chain_lease(
+                "vm-3",
+                AcquireChainLeaseRequest {
+                    chain_id: "c-c".into(),
+                    source: src("d-c"),
+                },
+            )
+            .await
+            .unwrap();
         assert!(pool.acquire_lease("vm-check", "c-b").is_none());
         assert!(pool.acquire_lease("vm-check", "c-a").is_some());
         assert_eq!(daemon.release_vm("vm-3"), 1);
         assert_eq!(daemon.release_vm("vm-check"), 1);
 
         // Inserting a 2-slab chain evicts both c-a and c-c.
-        assert!(matches!(
-            daemon
-                .handle(
-                    "vm-4",
-                    ControlRequest::AcquireChainLease {
-                        chain_id: "c-big".into(),
-                        source: src("d-big"),
-                    },
-                )
-                .await,
-            ControlResponse::Acquired(_)
-        ));
+        daemon
+            .acquire_chain_lease(
+                "vm-4",
+                AcquireChainLeaseRequest {
+                    chain_id: "c-big".into(),
+                    source: src("d-big"),
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(pool.free_slab_count(), 0);
         assert!(pool.acquire_lease("vm-check", "c-a").is_none());
         assert!(pool.acquire_lease("vm-check", "c-c").is_none());

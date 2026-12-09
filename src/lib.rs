@@ -13,7 +13,8 @@ pub use chain_cache::{
 };
 pub use error::Error;
 pub use snapshotter::{
-    ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, DmLinearDevice,
-    ErofsSnapshotter, LinearSegment, OciLayerSource, vsock_host_socket_path,
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ChainLease, ControlPlaneClient,
+    DmLinearDevice, ErofsSnapshotter, LinearSegment, OciLayerSource, ReleaseChainLeaseRequest,
+    ReleaseChainLeaseResponse, vsock_host_socket_path,
 };
 pub use vmm_client::{FirecrackerClient, MIN_GUEST_CID, VsockDevice};

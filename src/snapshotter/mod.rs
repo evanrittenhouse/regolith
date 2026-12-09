@@ -3,7 +3,8 @@ pub mod proto;
 
 pub use dm::DmLinearDevice;
 pub use proto::{
-    ChainLease, ControlPlaneClient, ControlRequest, ControlResponse, LinearSegment, OciLayerSource,
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ChainLease, ControlPlaneClient,
+    LinearSegment, OciLayerSource, ReleaseChainLeaseRequest, ReleaseChainLeaseResponse,
     vsock_host_socket_path,
 };
 
@@ -127,23 +128,22 @@ impl ErofsSnapshotter {
         chain_id: &str,
         source: Option<OciLayerSource>,
     ) -> Result<Option<ChainLease>, Error> {
-        let response = self
-            .client
-            .lock()
-            .await
-            .send(&ControlRequest::AcquireChainLease {
-                chain_id: chain_id.to_owned(),
-                source,
-            })
-            .await?;
+        let req = AcquireChainLeaseRequest {
+            chain_id: chain_id.to_owned(),
+            source,
+        };
 
-        match response {
-            ControlResponse::Acquired(lease) => Ok(Some(lease)),
-            ControlResponse::NotFound { .. } => Ok(None),
-            ControlResponse::Error { message } => Err(Error::InvalidChain(message)),
-            ControlResponse::Released => {
-                Err(Error::InvalidChain("unexpected released response".into()))
+        match self.client.lock().await.acquire_chain_lease(req).await {
+            Ok(resp) => {
+                let lease = resp
+                    .lease
+                    .ok_or_else(|| Error::InvalidLease("missing lease in response".into()))?
+                    .into();
+
+                Ok(Some(lease))
             }
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(status) => Err(Error::InvalidChain(status.message().to_owned())),
         }
     }
 
@@ -462,17 +462,11 @@ impl Snapshotter for ErofsSnapshotter {
         };
 
         if let Some(lease_id) = lease_id {
-            let resp = self
-                .client
+            self.client
                 .lock()
                 .await
-                .send(&ControlRequest::ReleaseChainLease { lease_id })
-                .await
-                .map_err(|err| tonic::Status::internal(err.to_string()))?;
-
-            if let ControlResponse::Error { message } = resp {
-                return Err(tonic::Status::internal(message));
-            }
+                .release_chain_lease(ReleaseChainLeaseRequest { lease_id })
+                .await?;
         }
 
         // Only remove once the full deletion has completed. containerd's GC cycle retries `remove()`
@@ -562,7 +556,7 @@ mod tests {
 
         let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
             .await
@@ -583,7 +577,7 @@ mod tests {
         assert_eq!(hit.to_dm_table("/dev/pmem0"), "0 8 linear /dev/pmem0 0");
 
         drop(snapshotter);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -595,7 +589,7 @@ mod tests {
         let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
         let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
             .await
@@ -625,7 +619,7 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -637,7 +631,7 @@ mod tests {
         let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
         let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
             .await
@@ -678,7 +672,7 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -690,7 +684,7 @@ mod tests {
         let pool = Arc::new(PmemPool::create(&pool_file.path, 2 * SLAB_SIZE_BYTES).unwrap());
         let daemon = Arc::new(HostDaemon::new(pool, NoopFetcher));
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
-        let server_task = tokio::spawn(async move { server.accept_one().await.unwrap() });
+        let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
         let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
             .await
@@ -765,6 +759,6 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root_dir.path);
         drop(snapshotter);
-        server_task.await.unwrap();
+        server_task.abort();
     }
 }

@@ -54,6 +54,13 @@ impl FirecrackerClient {
         self.put_json("/vsock", body).await
     }
 
+    /// Sends `PUT /actions` (`InstanceStart`) to boot the Firecracker microVM.
+    pub async fn start_instance(&self) -> Result<(), Error> {
+        let body = br#"{"action_type":"InstanceStart"}"#.to_vec();
+
+        self.put_json("/actions", body).await
+    }
+
     /// Binds the host-side control-plane listener at `{vsock.uds_path}_{port}` and attaches
     /// `vsock` to the microVM via `PUT /vsock`.
     ///

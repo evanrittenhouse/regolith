@@ -1,8 +1,13 @@
+pub mod admin;
 pub mod cache;
 pub mod fetcher;
 pub mod server;
 pub mod settings;
 
+pub use admin::{
+    Admin, AdminClient, AdminService, AttachVmRequest, AttachVmResponse, ReleaseVmRequest,
+    ReleaseVmResponse, VmType,
+};
 pub use cache::{CachePolicy, LruCache, SecondTouchLru};
 pub use fetcher::{ChainFetcher, OciFetcher};
 pub use server::VmControlServer;

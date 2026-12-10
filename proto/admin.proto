@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package erofs.admin.v1;
+
+service Admin {
+  rpc AttachVm(AttachVmRequest) returns (AttachVmResponse);
+  rpc ReleaseVm(ReleaseVmRequest) returns (ReleaseVmResponse);
+}
+
+enum VmType {
+  VM_TYPE_UNSPECIFIED = 0;
+  VM_TYPE_FIRECRACKER = 1;
+}
+
+message AttachVmRequest {
+  string vm_id = 1;
+  VmType vm_type = 2;
+  string api_socket = 3;
+  string vsock_uds = 4;
+  bool start_vm = 5;
+}
+
+message AttachVmResponse {}
+
+message ReleaseVmRequest {
+  string vm_id = 1;
+}
+
+message ReleaseVmResponse {
+  uint64 released_leases = 1;
+}

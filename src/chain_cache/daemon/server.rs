@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,6 +48,23 @@ impl<F: ChainFetcher, C: CachePolicy> VmControlServer<F, C> {
         Server::builder()
             .add_service(ControlPlaneServer::new(service))
             .serve_with_incoming(UnixListenerStream::new(self.listener))
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn run_with_shutdown<S>(self, shutdown: S) -> Result<(), Error>
+    where
+        S: Future<Output = ()> + Send,
+    {
+        let service = VmControlService {
+            vm_id: self.vm_id,
+            daemon: self.daemon,
+        };
+
+        Server::builder()
+            .add_service(ControlPlaneServer::new(service))
+            .serve_with_incoming_shutdown(UnixListenerStream::new(self.listener), shutdown)
             .await?;
 
         Ok(())
@@ -148,7 +166,7 @@ mod tests {
         let server = VmControlServer::bind("vm-42", &sock.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let mut client = ControlPlaneClient::connect(&sock.path).await.unwrap();
+        let client = ControlPlaneClient::connect(&sock.path).await.unwrap();
 
         let miss = client
             .acquire_chain_lease(AcquireChainLeaseRequest {

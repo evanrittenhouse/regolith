@@ -7,9 +7,10 @@ pub mod snapshotter;
 pub mod vmm_client;
 
 pub use chain_cache::{
-    CachePolicy, ChainFetcher, DaemonSettings, HostDaemon, LruCache, MkfsErofsImageMethod,
-    OciFetcher, PMEM_ALIGN_BYTES, PmemPool, SLAB_SIZE_BYTES, SecondTouchLru, SharedPmem,
-    VmControlServer,
+    Admin, AdminClient, AdminService, AttachVmRequest, AttachVmResponse, CachePolicy, ChainFetcher,
+    DaemonSettings, HostDaemon, LruCache, MkfsErofsImageMethod, OciFetcher, PMEM_ALIGN_BYTES,
+    PmemPool, ReleaseVmRequest, ReleaseVmResponse, SLAB_SIZE_BYTES, SecondTouchLru, SharedPmem,
+    VmControlServer, VmType,
 };
 pub use error::Error;
 pub use snapshotter::{
@@ -17,4 +18,4 @@ pub use snapshotter::{
     DmLinearDevice, ErofsSnapshotter, LinearSegment, OciLayerSource, ReleaseChainLeaseRequest,
     ReleaseChainLeaseResponse, vsock_host_socket_path,
 };
-pub use vmm_client::{FirecrackerClient, MIN_GUEST_CID, VsockDevice};
+pub use vmm_client::{MIN_GUEST_CID, VsockDevice};

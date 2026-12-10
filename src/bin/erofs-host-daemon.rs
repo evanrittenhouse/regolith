@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use clap::Parser;
 use erofs_layer_share::{
-    CachePolicy, ChainFetcher, DaemonSettings, FirecrackerClient, HostDaemon, LruCache, OciFetcher,
-    PmemPool, SecondTouchLru, SharedPmem, VsockDevice,
+    Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings, HostDaemon,
+    LruCache, OciFetcher, PmemPool, SecondTouchLru, SharedPmem, VmType,
 };
-use tokio::io::{self, AsyncBufReadExt, BufReader};
-use tokio::task::JoinSet;
+use tokio::net::UnixListener;
+use tonic::Request;
 
 #[derive(Clone)]
 struct VmSpec {
@@ -58,46 +58,14 @@ struct Args {
     #[arg(long, default_value_t = 5252)]
     vsock_port: u32,
 
+    #[arg(long, default_value = "/run/erofs-layer-share/admin.sock")]
+    admin_socket: PathBuf,
+
     #[arg(long = "vm", value_name = "ID:API_SOCKET:VSOCK_UDS")]
     vms: Vec<VmSpec>,
 
     #[arg(long)]
-    stdin_vms: bool,
-
-    #[arg(long)]
     no_second_touch: bool,
-}
-
-async fn attach_vm<F: ChainFetcher, C: CachePolicy>(
-    vm: VmSpec,
-    pmem: &SharedPmem,
-    vsock_port: u32,
-    daemon: Arc<HostDaemon<F, C>>,
-    servers: &mut JoinSet<()>,
-) -> Result<(), Box<dyn Error>> {
-    let vsock = VsockDevice::new(&vm.vsock_uds);
-    let control_socket = vsock.host_socket_path(vsock_port);
-    if let Some(parent) = control_socket.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    if control_socket.exists() {
-        fs::remove_file(&control_socket)?;
-    }
-
-    let fc = FirecrackerClient::new(&vm.api_socket);
-    fc.mount_pmem(pmem).await?;
-    let server = fc
-        .attach_control_plane(&vm.id, &vsock, vsock_port, daemon)
-        .await?;
-
-    let vm_id = vm.id;
-    servers.spawn(async move {
-        if let Err(err) = server.run().await {
-            eprintln!("control server for {vm_id} exited with error: {err}");
-        }
-    });
-
-    Ok(())
 }
 
 async fn run_daemon<F: ChainFetcher, C: CachePolicy>(
@@ -105,30 +73,32 @@ async fn run_daemon<F: ChainFetcher, C: CachePolicy>(
     pmem: SharedPmem,
     daemon: Arc<HostDaemon<F, C>>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut servers = JoinSet::new();
+    let admin = AdminService::new(daemon, pmem, args.vsock_port);
 
     for vm in args.vms {
-        attach_vm(vm, &pmem, args.vsock_port, Arc::clone(&daemon), &mut servers).await?;
+        admin
+            .attach_vm(Request::new(AttachVmRequest {
+                vm_id: vm.id,
+                vm_type: VmType::Firecracker as i32,
+                api_socket: vm.api_socket.display().to_string(),
+                vsock_uds: vm.vsock_uds.display().to_string(),
+                start_vm: false,
+            }))
+            .await?;
     }
 
-    if args.stdin_vms {
-        let mut lines = BufReader::new(io::stdin()).lines();
-        while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let vm: VmSpec = trimmed.parse()?;
-            let id = vm.id.clone();
-            attach_vm(vm, &pmem, args.vsock_port, Arc::clone(&daemon), &mut servers).await?;
-            println!("attached {id}");
-        }
+    if let Some(parent) = args
+        .admin_socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
     }
-
-    while let Some(res) = servers.join_next().await {
-        res?;
+    if args.admin_socket.exists() {
+        fs::remove_file(&args.admin_socket)?;
     }
+    let admin_listener = UnixListener::bind(&args.admin_socket)?;
+    admin.serve(admin_listener).await?;
 
     Ok(())
 }
@@ -136,9 +106,6 @@ async fn run_daemon<F: ChainFetcher, C: CachePolicy>(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    if args.vms.is_empty() && !args.stdin_vms {
-        return Err("provide at least one --vm or pass --stdin-vms".into());
-    }
 
     let _settings: DaemonSettings = match &args.config {
         Some(path) => foundations::settings::from_file(path)?,

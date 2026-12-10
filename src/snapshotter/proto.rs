@@ -240,19 +240,21 @@ impl ControlPlaneClient {
     }
 
     pub async fn acquire_chain_lease(
-        &mut self,
+        &self,
         request: AcquireChainLeaseRequest,
     ) -> Result<AcquireChainLeaseResponse, Status> {
-        let resp = self.inner.acquire_chain_lease(request).await?;
+        let mut client = self.inner.clone();
+        let resp = client.acquire_chain_lease(request).await?;
 
         Ok(resp.into_inner())
     }
 
     pub async fn release_chain_lease(
-        &mut self,
+        &self,
         request: ReleaseChainLeaseRequest,
     ) -> Result<ReleaseChainLeaseResponse, Status> {
-        let resp = self.inner.release_chain_lease(request).await?;
+        let mut client = self.inner.clone();
+        let resp = client.release_chain_lease(request).await?;
 
         Ok(resp.into_inner())
     }

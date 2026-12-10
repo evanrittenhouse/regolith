@@ -11,7 +11,6 @@ pub use proto::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
 use std::time::SystemTime;
 use std::vec::IntoIter;
@@ -70,7 +69,7 @@ impl SnapshotRecord {
 
 pub struct ErofsSnapshotter {
     // Tokio mutex makes it easier to work across the await points here
-    client: Mutex<ControlPlaneClient>,
+    client: ControlPlaneClient,
     pmem_device: PathBuf,
     root: PathBuf,
     snapshots: StdMutex<HashMap<String, SnapshotRecord>>,
@@ -83,7 +82,7 @@ impl ErofsSnapshotter {
             let client = ControlPlaneClient::connect_vsock(vsock_port).await?;
 
             return Ok(Self {
-                client: Mutex::new(client),
+                client,
                 pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
                 root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
                 snapshots: StdMutex::new(HashMap::new()),
@@ -105,7 +104,7 @@ impl ErofsSnapshotter {
         let client = ControlPlaneClient::connect(socket_path).await?;
 
         Ok(Self {
-            client: Mutex::new(client),
+            client,
             pmem_device: PathBuf::from(DEFAULT_PMEM_DEVICE),
             root: PathBuf::from(DEFAULT_SNAPSHOT_ROOT),
             snapshots: StdMutex::new(HashMap::new()),
@@ -134,7 +133,7 @@ impl ErofsSnapshotter {
             source,
         };
 
-        match self.client.lock().await.acquire_chain_lease(req).await {
+        match self.client.acquire_chain_lease(req).await {
             Ok(resp) => {
                 let lease = resp
                     .lease
@@ -502,8 +501,6 @@ impl Snapshotter for ErofsSnapshotter {
 
         if let Some(lease_id) = lease_id {
             self.client
-                .lock()
-                .await
                 .release_chain_lease(ReleaseChainLeaseRequest { lease_id })
                 .await?;
         }

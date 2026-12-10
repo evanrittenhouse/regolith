@@ -7,7 +7,7 @@ use std::sync::Arc;
 use clap::Parser;
 use erofs_layer_share::{
     Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings, HostDaemon,
-    LruCache, OciFetcher, PmemPool, SecondTouchLru, SharedPmem, VmType,
+    LruCache, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
 };
 use tokio::net::UnixListener;
 use tonic::Request;
@@ -123,7 +123,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&args.work_dir)?;
 
     let pool = Arc::new(PmemPool::create(&args.pool, pool_size_bytes)?);
-    let fetcher = OciFetcher::new(&args.work_dir);
+    let fetcher = UpstreamFetcher::new(&args.work_dir);
     let pmem = SharedPmem::try_new(&args.pmem_id, &args.pool)?;
 
     if args.no_second_touch {

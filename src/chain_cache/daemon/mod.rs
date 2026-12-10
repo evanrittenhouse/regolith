@@ -9,7 +9,7 @@ pub use admin::{
     ReleaseVmResponse, VmType,
 };
 pub use cache::{CachePolicy, LruCache, SecondTouchLru};
-pub use fetcher::{ChainFetcher, OciFetcher};
+pub use fetcher::{ChainFetcher, UpstreamFetcher};
 pub use server::VmControlServer;
 pub use settings::{DaemonSettings, MkfsErofsImageMethod};
 

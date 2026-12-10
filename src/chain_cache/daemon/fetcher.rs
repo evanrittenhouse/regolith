@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use flate2::read::GzDecoder;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
+use tokio::sync::broadcast;
 
 use crate::error::Error;
 use crate::snapshotter::proto::OciLayerSource;
@@ -20,20 +24,24 @@ pub trait ChainFetcher: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<PathBuf>, Error>> + Send;
 }
 
-pub struct OciFetcher {
+type CoalescedFetchesMap = Mutex<HashMap<String, broadcast::Sender<Option<PathBuf>>>>;
+
+pub struct UpstreamFetcher {
     client: Client,
     auth: RegistryAuth,
     work_dir: PathBuf,
     mkfs_erofs_bin: PathBuf,
+    coalesced_fetches: CoalescedFetchesMap,
 }
 
-impl OciFetcher {
+impl UpstreamFetcher {
     pub fn new(work_dir: impl Into<PathBuf>) -> Self {
         Self {
             client: Client::default(),
             auth: RegistryAuth::Anonymous,
             work_dir: work_dir.into(),
             mkfs_erofs_bin: PathBuf::from("mkfs.erofs"),
+            coalesced_fetches: Mutex::new(HashMap::default()),
         }
     }
 
@@ -103,9 +111,57 @@ impl OciFetcher {
             })
             .collect()
     }
+
+    async fn coalesce<F, Fut>(&self, layer_ref: &str, fetch_fn: F) -> Result<Option<PathBuf>, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<PathBuf>, Error>>,
+    {
+        let role = match self
+            .coalesced_fetches
+            .lock()
+            .unwrap()
+            .entry(layer_ref.to_owned())
+        {
+            Entry::Occupied(entry) => FetchRole::Waiter(entry.get().subscribe()),
+
+            Entry::Vacant(entry) => {
+                let (tx, _) = broadcast::channel(1);
+                entry.insert(tx.clone());
+                let guard = InflightGuard {
+                    fetches: &self.coalesced_fetches,
+                    key: layer_ref.to_owned(),
+                };
+
+                FetchRole::Leader(tx, guard)
+            }
+        };
+
+        let (tx, guard) = match role {
+            FetchRole::Waiter(mut rx) => {
+                let value = rx
+                    .recv()
+                    .await
+                    .map_err(|_| tonic::Status::internal("receiving fetch broadcast message"))?;
+
+                return Ok(value);
+            }
+            FetchRole::Leader(tx, guard) => (tx, guard),
+        };
+
+        let result = fetch_fn().await?;
+
+        // broadcast only sends messages sent after subscribe() is called. We drop the value before
+        // sending to guarantee that we can't subscribe() just before the send() is called - the
+        // subscribing thread would see Vacant instead.
+        drop(guard);
+        let _ = tx.send(result.clone());
+
+        Ok(result)
+    }
 }
 
-impl ChainFetcher for OciFetcher {
+impl ChainFetcher for UpstreamFetcher {
     async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
         let reference: Reference = source.image_ref.parse().map_err(|err| {
             Error::InvalidChain(format!("invalid image ref {:?}: {err}", source.image_ref))
@@ -116,29 +172,50 @@ impl ChainFetcher for OciFetcher {
         let stem = Self::sanitize_filename(&source.layer_digest);
         let blob_path = self.work_dir.join(format!("{stem}.blob"));
         let erofs_path = self.work_dir.join(format!("{stem}.erofs"));
+        let layer_ref = source.layer_digest.as_str();
 
-        self.client
-            .auth(&reference, &self.auth, RegistryOperation::Pull)
-            .await
-            .map_err(|err| Error::Io(io::Error::other(format!("OCI auth failed: {err}"))))?;
-
-        {
-            // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
-            let mut out = tokio::fs::File::create(&blob_path).await?;
+        self.coalesce(layer_ref, || async {
             self.client
-                .pull_blob(&reference, source.layer_digest.as_str(), &mut out)
+                .auth(&reference, &self.auth, RegistryOperation::Pull)
                 .await
-                .map_err(|err| {
-                    let _ = fs::remove_file(&blob_path);
-                    Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
-                })?;
-        }
+                .map_err(|err| Error::Io(io::Error::other(format!("OCI auth failed: {err}"))))?;
 
-        let convert_result = self.tar_blob_to_erofs(&blob_path, &erofs_path);
-        let _ = fs::remove_file(&blob_path);
-        convert_result?;
+            {
+                let mut out = tokio::fs::File::create(&blob_path).await?;
 
-        Ok(Some(erofs_path))
+                // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
+                self.client
+                    .pull_blob(&reference, layer_ref, &mut out)
+                    .await
+                    .map_err(|err| {
+                        let _ = fs::remove_file(&blob_path);
+                        Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
+                    })?;
+            }
+
+            let convert_result = self.tar_blob_to_erofs(&blob_path, &erofs_path);
+            let _ = fs::remove_file(&blob_path);
+            convert_result?;
+
+            Ok(Some(erofs_path))
+        })
+        .await
+    }
+}
+
+enum FetchRole<'a> {
+    Waiter(broadcast::Receiver<Option<PathBuf>>),
+    Leader(broadcast::Sender<Option<PathBuf>>, InflightGuard<'a>),
+}
+
+struct InflightGuard<'a> {
+    fetches: &'a CoalescedFetchesMap,
+    key: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.fetches.lock().unwrap().remove(&self.key);
     }
 }
 
@@ -202,7 +279,7 @@ cat > "$4"
     fn converts_gzip_and_raw_tar_blobs_via_mkfs_erofs() {
         let dir = TempDir::new("mkfs");
         let mock_mkfs = write_mock_mkfs(&dir.path);
-        let fetcher = OciFetcher::new(&dir.path).with_mkfs_erofs_bin(&mock_mkfs);
+        let fetcher = UpstreamFetcher::new(&dir.path).with_mkfs_erofs_bin(&mock_mkfs);
 
         let payload = b"fake-uncompressed-tar-stream";
 
@@ -223,5 +300,162 @@ cat > "$4"
             .tar_blob_to_erofs(&raw_blob, &erofs_from_raw)
             .unwrap();
         assert_eq!(fs::read(&erofs_from_raw).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn coalesces_concurrent_inflight_fetches_into_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = TempDir::new("coalesce");
+        let fetcher = Arc::new(UpstreamFetcher::new(&dir.path));
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let expected = dir.path.join("layer.erofs");
+
+        let f1 = Arc::clone(&fetcher);
+        let c1 = Arc::clone(&fetch_count);
+        let s1 = Arc::clone(&started);
+        let r1 = Arc::clone(&release);
+        let p1 = expected.clone();
+        let leader = tokio::spawn(async move {
+            f1.coalesce("sha256:shared", || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                s1.notify_one();
+                r1.notified().await;
+                Ok(Some(p1))
+            })
+            .await
+        });
+
+        started.notified().await;
+
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let f = Arc::clone(&fetcher);
+            let c = Arc::clone(&fetch_count);
+            waiters.push(tokio::spawn(async move {
+                f.coalesce("sha256:shared", || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                })
+                .await
+            }));
+        }
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        assert_eq!(leader.await.unwrap().unwrap(), Some(expected.clone()));
+        for w in waiters {
+            assert_eq!(w.await.unwrap().unwrap(), Some(expected.clone()));
+        }
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(fetcher.coalesced_fetches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleans_up_coalesced_entry_on_error_and_allows_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = TempDir::new("coalesce-err");
+        let fetcher = Arc::new(UpstreamFetcher::new(&dir.path));
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let f1 = Arc::clone(&fetcher);
+        let c1 = Arc::clone(&fetch_count);
+        let s1 = Arc::clone(&started);
+        let r1 = Arc::clone(&release);
+        let leader = tokio::spawn(async move {
+            f1.coalesce("sha256:flaky", || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                s1.notify_one();
+                r1.notified().await;
+                Err(Error::InvalidChain("upstream failure".into()))
+            })
+            .await
+        });
+
+        started.notified().await;
+
+        let f2 = Arc::clone(&fetcher);
+        let c2 = Arc::clone(&fetch_count);
+        let waiter = tokio::spawn(async move {
+            f2.coalesce("sha256:flaky", || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        assert!(leader.await.unwrap().is_err());
+        assert!(waiter.await.unwrap().is_err());
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(fetcher.coalesced_fetches.lock().unwrap().is_empty());
+
+        let expected = dir.path.join("retry.erofs");
+        let retry = fetcher
+            .coalesce("sha256:flaky", || async {
+                fetch_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(expected.clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(retry, Some(expected));
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cleans_up_coalesced_entry_when_leader_is_cancelled() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let dir = TempDir::new("coalesce-cancel");
+        let fetcher = Arc::new(UpstreamFetcher::new(&dir.path));
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+
+        let f1 = Arc::clone(&fetcher);
+        let s1 = Arc::clone(&started);
+        let g1 = Arc::clone(&gate);
+        let leader = tokio::spawn(async move {
+            f1.coalesce("sha256:cancel", || async move {
+                s1.notify_one();
+                g1.notified().await;
+                Ok(None)
+            })
+            .await
+        });
+
+        started.notified().await;
+
+        let f2 = Arc::clone(&fetcher);
+        let waiter = tokio::spawn(async move {
+            f2.coalesce("sha256:cancel", || async move { Ok(None) })
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        leader.abort();
+        let _ = leader.await;
+
+        assert!(waiter.await.unwrap().is_err());
+        assert!(fetcher.coalesced_fetches.lock().unwrap().is_empty());
+
+        let expected = dir.path.join("after-cancel.erofs");
+        let res = fetcher
+            .coalesce("sha256:cancel", || async { Ok(Some(expected.clone())) })
+            .await
+            .unwrap();
+        assert_eq!(res, Some(expected));
     }
 }

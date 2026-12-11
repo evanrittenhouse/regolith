@@ -7,7 +7,7 @@ use std::sync::Arc;
 use clap::Parser;
 use erofs_layer_share::{
     Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings, HostDaemon,
-    LruCache, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
+    LruCache, MkfsErofsImageMethod, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
 };
 use tokio::net::UnixListener;
 use tonic::Request;
@@ -107,7 +107,7 @@ async fn run_daemon<F: ChainFetcher, C: CachePolicy>(
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
-    let _settings: DaemonSettings = match &args.config {
+    let settings: DaemonSettings = match &args.config {
         Some(path) => foundations::settings::from_file(path)?,
         None => DaemonSettings::default(),
     };
@@ -123,7 +123,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&args.work_dir)?;
 
     let pool = Arc::new(PmemPool::create(&args.pool, pool_size_bytes)?);
-    let fetcher = UpstreamFetcher::new(&args.work_dir);
+    let fetcher =
+        UpstreamFetcher::new(&args.work_dir).with_image_method(settings.mkfserofs_image_method);
+    if settings.mkfserofs_image_method == MkfsErofsImageMethod::OciStream
+        && !fetcher.supports_oci_stream()
+    {
+        return Err(
+            "mkfserofs-image-method=OciStream requires mkfs.erofs with --oci support (erofs-utils >= 1.9)"
+                .into(),
+        );
+    }
     let pmem = SharedPmem::try_new(&args.pmem_id, &args.pool)?;
 
     if args.no_second_touch {

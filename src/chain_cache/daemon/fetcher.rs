@@ -12,6 +12,7 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use tokio::sync::broadcast;
 
+use super::settings::MkfsErofsImageMethod;
 use crate::error::Error;
 use crate::snapshotter::proto::OciLayerSource;
 
@@ -31,6 +32,7 @@ pub struct UpstreamFetcher {
     auth: RegistryAuth,
     work_dir: PathBuf,
     mkfs_erofs_bin: PathBuf,
+    image_method: MkfsErofsImageMethod,
     coalesced_fetches: CoalescedFetchesMap,
 }
 
@@ -41,6 +43,7 @@ impl UpstreamFetcher {
             auth: RegistryAuth::Anonymous,
             work_dir: work_dir.into(),
             mkfs_erofs_bin: PathBuf::from("mkfs.erofs"),
+            image_method: MkfsErofsImageMethod::TarStream,
             coalesced_fetches: Mutex::new(HashMap::default()),
         }
     }
@@ -55,6 +58,56 @@ impl UpstreamFetcher {
         self.mkfs_erofs_bin = bin.into();
 
         self
+    }
+
+    pub fn with_image_method(mut self, method: MkfsErofsImageMethod) -> Self {
+        self.image_method = method;
+
+        self
+    }
+
+    /// Returns true if the configured `mkfs.erofs` binary advertises `--oci` support (`erofs-utils >= 1.9`).
+    pub fn supports_oci_stream(&self) -> bool {
+        let Ok(output) = Command::new(&self.mkfs_erofs_bin)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+
+        String::from_utf8_lossy(&output.stdout).contains("--oci")
+            || String::from_utf8_lossy(&output.stderr).contains("--oci")
+    }
+
+    fn oci_blob_to_erofs(
+        &self,
+        image_ref: &str,
+        layer_digest: &str,
+        erofs_path: &Path,
+    ) -> Result<(), Error> {
+        let output = Command::new(&self.mkfs_erofs_bin)
+            // Uncompressed + noinline_data keeps blocks 4 KiB-aligned for guest FS-DAX.
+            .arg(format!("--oci=f,blob={layer_digest}"))
+            .args(["-E", "noinline_data"])
+            .arg(erofs_path)
+            .arg(image_ref)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+
+        if !output.status.success() {
+            let _ = fs::remove_file(erofs_path);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            return Err(Error::Io(io::Error::other(format!(
+                "mkfs.erofs --oci failed: {}",
+                stderr.trim()
+            ))));
+        }
+
+        Ok(())
     }
 
     fn tar_blob_to_erofs(&self, blob_path: &Path, erofs_path: &Path) -> Result<(), Error> {
@@ -175,29 +228,41 @@ impl ChainFetcher for UpstreamFetcher {
         let layer_ref = source.layer_digest.as_str();
 
         self.coalesce(layer_ref, || async {
-            self.client
-                .auth(&reference, &self.auth, RegistryOperation::Pull)
-                .await
-                .map_err(|err| Error::Io(io::Error::other(format!("OCI auth failed: {err}"))))?;
+            match self.image_method {
+                MkfsErofsImageMethod::OciStream => {
+                    self.oci_blob_to_erofs(&source.image_ref, layer_ref, &erofs_path)?;
 
-            {
-                let mut out = tokio::fs::File::create(&blob_path).await?;
+                    Ok(Some(erofs_path))
+                }
 
-                // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
-                self.client
-                    .pull_blob(&reference, layer_ref, &mut out)
-                    .await
-                    .map_err(|err| {
-                        let _ = fs::remove_file(&blob_path);
-                        Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
-                    })?;
+                MkfsErofsImageMethod::TarStream => {
+                    self.client
+                        .auth(&reference, &self.auth, RegistryOperation::Pull)
+                        .await
+                        .map_err(|err| {
+                            Error::Io(io::Error::other(format!("OCI auth failed: {err}")))
+                        })?;
+
+                    {
+                        let mut out = tokio::fs::File::create(&blob_path).await?;
+
+                        // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
+                        self.client
+                            .pull_blob(&reference, layer_ref, &mut out)
+                            .await
+                            .map_err(|err| {
+                                let _ = fs::remove_file(&blob_path);
+                                Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
+                            })?;
+                    }
+
+                    let convert_result = self.tar_blob_to_erofs(&blob_path, &erofs_path);
+                    let _ = fs::remove_file(&blob_path);
+                    convert_result?;
+
+                    Ok(Some(erofs_path))
+                }
             }
-
-            let convert_result = self.tar_blob_to_erofs(&blob_path, &erofs_path);
-            let _ = fs::remove_file(&blob_path);
-            convert_result?;
-
-            Ok(Some(erofs_path))
         })
         .await
     }
@@ -457,5 +522,57 @@ cat > "$4"
             .await
             .unwrap();
         assert_eq!(res, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn streams_oci_layer_via_mkfs_erofs_when_oci_stream_enabled() {
+        let dir = TempDir::new("oci-stream");
+        let mock_mkfs = dir.path.join("mock-mkfs-oci.sh");
+        let script = r#"#!/bin/sh
+set -eu
+if [ "$1" = "--help" ]; then
+  echo " --oci[=f|i]  generate image from OCI"
+  exit 0
+fi
+[ "$#" -eq 5 ]
+[ "$1" = "--oci=f,blob=sha256:deadbeef" ]
+[ "$2" = "-E" ]
+[ "$3" = "noinline_data" ]
+[ "$5" = "docker.io/library/alpine:latest" ]
+printf 'erofs-oci-bytes' > "$4"
+"#;
+        fs::write(&mock_mkfs, script).unwrap();
+        let mut perms = fs::metadata(&mock_mkfs).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_mkfs, perms).unwrap();
+
+        let fetcher = UpstreamFetcher::new(&dir.path)
+            .with_mkfs_erofs_bin(&mock_mkfs)
+            .with_image_method(MkfsErofsImageMethod::OciStream);
+
+        assert!(fetcher.supports_oci_stream());
+
+        let erofs = fetcher
+            .fetch(&OciLayerSource {
+                image_ref: "docker.io/library/alpine:latest".into(),
+                layer_digest: "sha256:deadbeef".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&erofs).unwrap(), b"erofs-oci-bytes");
+    }
+
+    #[test]
+    fn detects_when_mkfs_erofs_lacks_oci_support() {
+        let dir = TempDir::new("no-oci");
+        let mock_mkfs = dir.path.join("mock-mkfs-old.sh");
+        fs::write(&mock_mkfs, "#!/bin/sh\necho ' --tar=[fi]'\n").unwrap();
+        let mut perms = fs::metadata(&mock_mkfs).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_mkfs, perms).unwrap();
+
+        let fetcher = UpstreamFetcher::new(&dir.path).with_mkfs_erofs_bin(&mock_mkfs);
+        assert!(!fetcher.supports_oci_stream());
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use containerd_snapshots::tonic::transport::Server;
-use erofs_layer_share::ErofsSnapshotter;
+use erofs_layer_share::RegolithSnapshotter;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 
@@ -33,8 +33,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
     let mut snapshotter = match args.control_socket {
-        Some(path) => ErofsSnapshotter::connect_unix(path).await?,
-        None => ErofsSnapshotter::connect(args.vsock_port).await?,
+        Some(path) => RegolithSnapshotter::connect_unix(path).await?,
+        None => RegolithSnapshotter::connect(args.vsock_port).await?,
     };
 
     if let Some(root) = args.root {

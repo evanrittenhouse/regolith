@@ -67,7 +67,7 @@ impl SnapshotRecord {
     }
 }
 
-pub struct ErofsSnapshotter {
+pub struct RegolithSnapshotter {
     // Tokio mutex makes it easier to work across the await points here
     client: ControlPlaneClient,
     pmem_device: PathBuf,
@@ -75,7 +75,7 @@ pub struct ErofsSnapshotter {
     snapshots: StdMutex<HashMap<String, SnapshotRecord>>,
 }
 
-impl ErofsSnapshotter {
+impl RegolithSnapshotter {
     pub async fn connect(vsock_port: u32) -> Result<Self, Error> {
         #[cfg(target_os = "linux")]
         {
@@ -260,7 +260,7 @@ impl ErofsSnapshotter {
 }
 
 #[tonic::async_trait]
-impl Snapshotter for ErofsSnapshotter {
+impl Snapshotter for RegolithSnapshotter {
     type Error = tonic::Status;
     type InfoStream = Iter<IntoIter<Result<Info, Self::Error>>>;
 
@@ -362,7 +362,7 @@ impl Snapshotter for ErofsSnapshotter {
                         },
                     );
 
-                    // containerd will pull and unpack the requested image into this mount.
+                    // Local fallback: containerd will pull and unpack the requested image into this mount.
                     return Ok(vec![mount_info.mount]);
                 }
 
@@ -413,13 +413,67 @@ impl Snapshotter for ErofsSnapshotter {
         Err(tonic::Status::unimplemented("view is not implemented"))
     }
 
+    /// Change an active snapshot into a committed one.
+    ///
+    /// `key` and `name` represent the same snapshot, but are actually different strings. `key`
+    /// (for Active) is a temporary extraction key (`extract-879...`). `name` (for Committed) is
+    /// the actual chain ID (`sha256:57ev...`).
+    ///
+    /// containerd can call this on something like `docker commit`, which translates the
+    /// container's active snapshot to a committed one. This can also be called when a local
+    /// fallback Prepare() is being committed.
     async fn commit(
         &self,
-        _name: String,
-        _key: String,
-        _labels: HashMap<String, String>,
+        name: String,
+        key: String,
+        labels: HashMap<String, String>,
     ) -> Result<(), Self::Error> {
-        Err(tonic::Status::unimplemented("commit is not implemented"))
+        let mut snapshots = self.snapshots.lock().unwrap();
+        if snapshots.get(&name).is_some() {
+            return Err(tonic::Status::already_exists(name));
+        }
+
+        let Some(active) = snapshots.get(&key) else {
+            return Err(tonic::Status::not_found(key));
+        };
+
+        if active.kind != SnapshotKind::Active {
+            // The snapshot with the key must be active.
+            return Err(tonic::Status::failed_precondition(key));
+        }
+
+        let active_snapshot_dir = active
+            .snapshot_dir
+            .as_ref()
+            .expect("active snapshot must have upperdir/workdir");
+
+        // Don't need a workdir anymore - the committed snapshot's lowerdir will be the old active's upperdir.
+        fs::remove_dir_all(active_snapshot_dir.join("work"))?;
+        let lowerdir = active_snapshot_dir.join("upper");
+
+        let Some(active) = snapshots.remove(&key) else {
+            return Err(tonic::Status::failed_precondition(key));
+        };
+
+        let now = SystemTime::now();
+        snapshots.insert(
+            name.clone(),
+            SnapshotRecord {
+                kind: SnapshotKind::Committed,
+                name,
+                parent: active.parent,
+                labels,
+                created_at: now,
+                updated_at: now,
+                snapshot_dir: None,
+                lowerdir,
+                mount: None,
+                lease_id: None,
+                device: None,
+            },
+        );
+
+        Ok(())
     }
 
     async fn remove(&self, key: String) -> Result<(), Self::Error> {
@@ -462,32 +516,53 @@ impl Snapshotter for ErofsSnapshotter {
                         return Err(tonic::Status::internal(err.to_string()));
                     }
                 }
-                SnapshotKind::Committed => {
-                    // Unmount the dm-linear device and remove the mountpoint.
-                    #[cfg(target_os = "linux")]
-                    {
-                        use std::ffi::CString;
-                        use std::os::unix::ffi::OsStrExt;
 
-                        let cstr = CString::new(snapshot.lowerdir.as_os_str().as_bytes())
-                            .map_err(|err| tonic::Status::internal(err.to_string()))?;
-                        let ret = unsafe { libc::umount2(cstr.as_ptr(), 0) };
-                        if ret < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
-                                return Err(tonic::Status::internal(err.to_string()));
+                SnapshotKind::Committed => {
+                    // Local fallback committed snapshots do not have a device.
+                    let local_fallback = snapshot.device.is_none();
+
+                    if local_fallback {
+                        // Local fallback lowerdirs are in snapshots/<key>/upper after committing,
+                        // so we have to remove snapshots/<key> as well.
+                        if let Err(e) = fs::remove_dir_all(
+                            &snapshot
+                                .lowerdir
+                                .parent()
+                                .expect("lowerdir must be in snapshots root directory"),
+                        ) && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(tonic::Status::internal(
+                                "cannot remove lowerdir parent for local fallback",
+                            ));
+                        }
+                    } else {
+                        // If there's a backing device, we have to unmount that first. If that's
+                        // the case, we don't have the whole snapshots/<key>/parent issue to deal
+                        // with - the entire rootfs is at snapshots/<key>.
+                        #[cfg(target_os = "linux")]
+                        {
+                            let cstr = CString::new(snapshot.lowerdir.as_os_str().as_bytes())
+                                .map_err(|err| tonic::Status::internal(err.to_string()))?;
+                            use std::ffi::CString;
+                            use std::os::unix::ffi::OsStrExt;
+                            let ret = unsafe { libc::umount2(cstr.as_ptr(), 0) };
+                            if ret < 0 {
+                                let err = std::io::Error::last_os_error();
+                                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT))
+                                {
+                                    return Err(tonic::Status::internal(err.to_string()));
+                                }
                             }
                         }
-                    }
 
-                    if let Err(err) = fs::remove_dir(&snapshot.lowerdir)
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(tonic::Status::internal(err.to_string()));
+                        if let Err(err) = fs::remove_dir(&snapshot.lowerdir)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(tonic::Status::internal(err.to_string()));
+                        }
                     }
                 }
             };
-
             if let Some(device) = snapshot.device.as_ref() {
                 device
                     .remove()
@@ -601,7 +676,7 @@ mod tests {
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+        let snapshotter = RegolithSnapshotter::connect_unix(&sock_file.path)
             .await
             .unwrap();
 
@@ -631,7 +706,7 @@ mod tests {
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+        let snapshotter = RegolithSnapshotter::connect_unix(&sock_file.path)
             .await
             .unwrap()
             .with_root(&root_dir.path);
@@ -693,7 +768,7 @@ mod tests {
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+        let snapshotter = RegolithSnapshotter::connect_unix(&sock_file.path)
             .await
             .unwrap()
             .with_root(&root_dir.path);
@@ -746,7 +821,7 @@ mod tests {
         let server = VmControlServer::bind("vm-1", &sock_file.path, daemon).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+        let snapshotter = RegolithSnapshotter::connect_unix(&sock_file.path)
             .await
             .unwrap()
             .with_root(&root_dir.path);

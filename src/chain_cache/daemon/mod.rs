@@ -168,7 +168,7 @@ mod tests {
     use super::super::pmem::SLAB_SIZE_BYTES;
     use super::*;
     use crate::error::Error;
-    use crate::snapshotter::{ErofsSnapshotter, OciLayerSource};
+    use crate::snapshotter::{OciLayerSource, RegolithSnapshotter};
 
     struct TempPath {
         path: PathBuf,
@@ -231,7 +231,7 @@ mod tests {
         let server = VmControlServer::bind("vm-1", &sock_file.path, Arc::clone(&daemon)).unwrap();
         let server_task = tokio::spawn(async move { server.run().await.unwrap() });
 
-        let snapshotter = ErofsSnapshotter::connect_unix(&sock_file.path)
+        let snapshotter = RegolithSnapshotter::connect_unix(&sock_file.path)
             .await
             .unwrap();
 

@@ -15,7 +15,7 @@ pub use chain_cache::{
 pub use error::Error;
 pub use snapshotter::{
     AcquireChainLeaseRequest, AcquireChainLeaseResponse, ChainLease, ControlPlaneClient,
-    DmLinearDevice, ErofsSnapshotter, LinearSegment, OciLayerSource, ReleaseChainLeaseRequest,
+    DmLinearDevice, LinearSegment, OciLayerSource, RegolithSnapshotter, ReleaseChainLeaseRequest,
     ReleaseChainLeaseResponse, vsock_host_socket_path,
 };
 pub use vmm_client::{MIN_GUEST_CID, VsockDevice};

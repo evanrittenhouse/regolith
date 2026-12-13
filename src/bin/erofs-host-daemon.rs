@@ -133,6 +133,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .into(),
         );
     }
+
     let pmem = SharedPmem::try_new(&args.pmem_id, &args.pool)?;
 
     if args.no_second_touch {

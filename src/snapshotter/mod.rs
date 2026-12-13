@@ -18,7 +18,6 @@ use std::vec::IntoIter;
 use containerd_snapshots::api::types::Mount;
 use containerd_snapshots::tonic;
 use containerd_snapshots::{Info, Kind, Snapshotter, Usage};
-use tokio::sync::Mutex;
 use tokio_stream::Iter;
 
 use crate::error::Error;
@@ -44,7 +43,7 @@ struct SnapshotRecord {
     updated_at: SystemTime,
     /// Upperdir and workdir for the snapshot.
     snapshot_dir: Option<PathBuf>,
-    lowerdir: PathBuf,
+    lowerdir: Option<PathBuf>,
     mount: Option<Mount>,
     lease_id: Option<String>,
     device: Option<DmLinearDevice>,
@@ -169,15 +168,31 @@ impl RegolithSnapshotter {
         let snapshot_dir = self.root.join("snapshots").join(dir_name);
 
         let upperdir = snapshot_dir.join("upper");
-        let workdir = snapshot_dir.join("work");
         std::fs::create_dir_all(&upperdir)?;
+
+        if lowerdirs.is_empty() {
+            // Without a parent, we should just return a bind mount at the container's root.
+            // OverlayFS doesn't allow mounting without a lowerdir.
+            return Ok(MountInfo {
+                mount: Mount {
+                    r#type: "bind".into(),
+                    source: upperdir.display().to_string(),
+                    target: String::new(),
+                    options: vec!["rbind".into(), "rw".into()],
+                },
+                snapshot_dir: Some(snapshot_dir),
+                lowerdir: None,
+            });
+        }
+
+        let workdir = snapshot_dir.join("work");
         std::fs::create_dir_all(&workdir)?;
 
-        // !!! TODO !!! empty parnets can fail here apparently
         let lowerdir = lowerdirs[0].clone();
         let lowerdirs = lowerdirs
             .iter()
-            .map(|p| p.display().to_string())
+            // Creating a new mount and we're guaranteed to have lowerdirs.
+            .map(|p| p.as_ref().unwrap().display().to_string())
             .collect::<Vec<_>>();
 
         Ok(MountInfo {
@@ -191,7 +206,7 @@ impl RegolithSnapshotter {
                     format!("lowerdir={}", lowerdirs.join(":")),
                 ],
             },
-            snapshot_dir,
+            snapshot_dir: Some(snapshot_dir),
             lowerdir,
         })
     }
@@ -233,7 +248,7 @@ impl RegolithSnapshotter {
                 created_at: now,
                 updated_at: now,
                 snapshot_dir: None,
-                lowerdir,
+                lowerdir: Some(lowerdir),
                 mount: None,
                 lease_id: Some(lease.lease_id),
                 device: Some(device),
@@ -354,7 +369,7 @@ impl Snapshotter for RegolithSnapshotter {
                             labels,
                             created_at: now,
                             updated_at: now,
-                            snapshot_dir: Some(mount_info.snapshot_dir),
+                            snapshot_dir: mount_info.snapshot_dir,
                             lowerdir: mount_info.lowerdir.clone(),
                             mount: Some(mount_info.mount.clone()),
                             lease_id: None,
@@ -393,7 +408,7 @@ impl Snapshotter for RegolithSnapshotter {
                 labels,
                 created_at: now,
                 updated_at: now,
-                snapshot_dir: Some(mount_info.snapshot_dir),
+                snapshot_dir: mount_info.snapshot_dir,
                 lowerdir: mount_info.lowerdir.clone(),
                 mount: Some(mount_info.mount.clone()),
                 lease_id: None,
@@ -447,8 +462,9 @@ impl Snapshotter for RegolithSnapshotter {
             .as_ref()
             .expect("active snapshot must have upperdir/workdir");
 
-        // Don't need a workdir anymore - the committed snapshot's lowerdir will be the old active's upperdir.
-        fs::remove_dir_all(active_snapshot_dir.join("work"))?;
+        // Don't need a workdir anymore - the committed snapshot's lowerdir will be the old
+        // active's upperdir. Swallow the deletion because base layers may not have a workdir.
+        let _ = fs::remove_dir_all(active_snapshot_dir.join("work"));
         let lowerdir = active_snapshot_dir.join("upper");
 
         let Some(active) = snapshots.remove(&key) else {
@@ -466,7 +482,7 @@ impl Snapshotter for RegolithSnapshotter {
                 created_at: now,
                 updated_at: now,
                 snapshot_dir: None,
-                lowerdir,
+                lowerdir: Some(lowerdir),
                 mount: None,
                 lease_id: None,
                 device: None,
@@ -518,6 +534,10 @@ impl Snapshotter for RegolithSnapshotter {
                 }
 
                 SnapshotKind::Committed => {
+                    let lowerdir = snapshot
+                        .lowerdir
+                        .as_ref()
+                        .expect("committed snapshot must have lowerdir");
                     // Local fallback committed snapshots do not have a device.
                     let local_fallback = snapshot.device.is_none();
 
@@ -525,8 +545,7 @@ impl Snapshotter for RegolithSnapshotter {
                         // Local fallback lowerdirs are in snapshots/<key>/upper after committing,
                         // so we have to remove snapshots/<key> as well.
                         if let Err(e) = fs::remove_dir_all(
-                            &snapshot
-                                .lowerdir
+                            lowerdir
                                 .parent()
                                 .expect("lowerdir must be in snapshots root directory"),
                         ) && e.kind() != std::io::ErrorKind::NotFound
@@ -541,7 +560,7 @@ impl Snapshotter for RegolithSnapshotter {
                         // with - the entire rootfs is at snapshots/<key>.
                         #[cfg(target_os = "linux")]
                         {
-                            let cstr = CString::new(snapshot.lowerdir.as_os_str().as_bytes())
+                            let cstr = CString::new(lowerdir.as_os_str().as_bytes())
                                 .map_err(|err| tonic::Status::internal(err.to_string()))?;
                             use std::ffi::CString;
                             use std::os::unix::ffi::OsStrExt;
@@ -555,7 +574,7 @@ impl Snapshotter for RegolithSnapshotter {
                             }
                         }
 
-                        if let Err(err) = fs::remove_dir(&snapshot.lowerdir)
+                        if let Err(err) = fs::remove_dir(lowerdir)
                             && err.kind() != std::io::ErrorKind::NotFound
                         {
                             return Err(tonic::Status::internal(err.to_string()));
@@ -610,9 +629,11 @@ impl Snapshotter for RegolithSnapshotter {
 
 struct MountInfo {
     mount: Mount,
-    snapshot_dir: PathBuf,
-    /// The actual filesystem-based lowerdir of the mount.
-    lowerdir: PathBuf,
+    /// Directory for snapshots for this mount. This holds upperdir and workdir.
+    snapshot_dir: Option<PathBuf>,
+    /// The actual filesystem-based lowerdir of the mount. Base layers may not have one as they'd
+    /// be bind mounts.
+    lowerdir: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -723,7 +744,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 snapshot_dir: None,
-                lowerdir: lowerdir.clone(),
+                lowerdir: Some(lowerdir.clone()),
                 mount: None,
                 lease_id: None,
                 device: None,
@@ -739,8 +760,8 @@ mod tests {
         let expected_work = expected_snap_dir.join("work");
         assert!(expected_upper.is_dir());
         assert!(expected_work.is_dir());
-        assert_eq!(mount_info.snapshot_dir, expected_snap_dir);
-        assert_eq!(mount_info.lowerdir, lowerdir);
+        assert_eq!(mount_info.snapshot_dir, Some(expected_snap_dir));
+        assert_eq!(mount_info.lowerdir.as_ref(), Some(&lowerdir));
         assert_eq!(mount_info.mount.r#type, "overlay");
         assert_eq!(mount_info.mount.source, "overlay");
         assert_eq!(
@@ -787,7 +808,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 snapshot_dir: None,
-                lowerdir: root_dir.path.join("lower/els-vm-1-1"),
+                lowerdir: Some(root_dir.path.join("lower/els-vm-1-1")),
                 mount: None,
                 lease_id: None,
                 device: None,
@@ -841,7 +862,7 @@ mod tests {
                     created_at: now,
                     updated_at: now,
                     snapshot_dir: None,
-                    lowerdir: base_lower.clone(),
+                    lowerdir: Some(base_lower.clone()),
                     mount: None,
                     lease_id: None,
                     device: None,
@@ -857,7 +878,7 @@ mod tests {
                     created_at: now,
                     updated_at: now,
                     snapshot_dir: None,
-                    lowerdir: top_lower.clone(),
+                    lowerdir: Some(top_lower.clone()),
                     mount: None,
                     lease_id: None,
                     device: None,

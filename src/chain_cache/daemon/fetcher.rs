@@ -246,7 +246,6 @@ impl ChainFetcher for UpstreamFetcher {
                     {
                         let mut out = tokio::fs::File::create(&blob_path).await?;
 
-                        // !!! TODO !!! optimize this - ideally we can just stream to mkfs.erofs
                         self.client
                             .pull_blob(&reference, layer_ref, &mut out)
                             .await

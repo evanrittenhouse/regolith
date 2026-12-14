@@ -205,7 +205,7 @@ impl UpstreamFetcher {
         let result = fetch_fn().await?;
 
         // broadcast only sends messages sent after subscribe() is called. We drop the value before
-        // sending to guarantee that we can't subscribe() just before the send() is called - the
+        // sending to guarantee that we can't subscribe() just after the send() is called - the
         // subscribing thread would see Vacant instead.
         drop(guard);
         let _ = tx.send(result.clone());

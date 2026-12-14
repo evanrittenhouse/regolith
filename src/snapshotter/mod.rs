@@ -67,7 +67,6 @@ impl SnapshotRecord {
 }
 
 pub struct RegolithSnapshotter {
-    // Tokio mutex makes it easier to work across the await points here
     client: ControlPlaneClient,
     pmem_device: PathBuf,
     root: PathBuf,

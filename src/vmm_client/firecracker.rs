@@ -37,10 +37,6 @@ impl FirecrackerClient {
         }
     }
 
-    pub fn firecracker_socket(&self) -> &Path {
-        &self.firecracker_socket
-    }
-
     /// Sends `PUT /pmem/{id}` to the Firecracker API socket with `pmem` as JSON.
     pub async fn mount_pmem(&self, pmem: &SharedPmem) -> Result<(), Error> {
         let body = serde_json::to_vec(pmem)?;
@@ -138,9 +134,7 @@ mod tests {
     use std::io::Cursor;
 
     use crate::chain_cache::pmem::{PmemPool, SLAB_SIZE_BYTES};
-    use crate::snapshotter::proto::{
-        AcquireChainLeaseRequest, ControlPlaneClient, OciLayerSource,
-    };
+    use crate::snapshotter::proto::{AcquireChainLeaseRequest, ControlPlaneClient, OciLayerSource};
 
     struct TempSocket {
         path: PathBuf,

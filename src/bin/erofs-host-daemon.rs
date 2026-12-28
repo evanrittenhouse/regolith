@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use clap::Parser;
 use erofs_layer_share::{
-    Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings, HostDaemon,
-    LruCache, MkfsErofsImageMethod, PeerGossip, PmemPool, SecondTouchLru, SharedPmem,
-    UpstreamFetcher, VmType,
+    Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings,
+    GrpcPeerServer, GrpcPeerTransport, HostDaemon, LruCache, MkfsErofsImageMethod, PeerFetcher,
+    PeerGossip, PeerTransportMethod, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
 };
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 use tonic::Request;
 
 #[derive(Clone)]
@@ -104,6 +104,29 @@ async fn run_daemon<F: ChainFetcher, C: CachePolicy>(
     Ok(())
 }
 
+async fn run_with_fetcher<F: ChainFetcher>(
+    args: Args,
+    pool: Arc<PmemPool>,
+    pmem: SharedPmem,
+    fetcher: F,
+) -> Result<(), Box<dyn Error>> {
+    if args.no_second_touch {
+        let daemon = Arc::new(HostDaemon::with_cache_policy(
+            pool,
+            fetcher,
+            LruCache::default(),
+        ));
+        run_daemon(args, pmem, daemon).await
+    } else {
+        let daemon = Arc::new(HostDaemon::with_cache_policy(
+            pool,
+            fetcher,
+            SecondTouchLru::default(),
+        ));
+        run_daemon(args, pmem, daemon).await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
@@ -124,38 +147,48 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&args.work_dir)?;
 
     let pool = Arc::new(PmemPool::create(&args.pool, pool_size_bytes)?);
-    let mut fetcher = UpstreamFetcher::new(&args.work_dir)
-        .with_image_method(settings.mkfserofs_image_method.clone());
-
-    match &settings.mkfserofs_image_method {
-        MkfsErofsImageMethod::OciStream if !fetcher.supports_oci_stream() => {
-            return Err(
-                "mkfserofs-image-method=OciStream requires mkfs.erofs with --oci support (erofs-utils >= 1.9)"
-                    .into(),
-            );
-        }
-        MkfsErofsImageMethod::Lazy(gossip_settings) => {
-            let gossip = PeerGossip::start(gossip_settings).await?;
-            fetcher = fetcher.with_gossip(gossip);
-        }
-        _ => {}
-    }
-
     let pmem = SharedPmem::try_new(&args.pmem_id, &args.pool)?;
 
-    if args.no_second_touch {
-        let daemon = Arc::new(HostDaemon::with_cache_policy(
-            pool,
-            fetcher,
-            LruCache::default(),
-        ));
-        run_daemon(args, pmem, daemon).await
-    } else {
-        let daemon = Arc::new(HostDaemon::with_cache_policy(
-            pool,
-            fetcher,
-            SecondTouchLru::default(),
-        ));
-        run_daemon(args, pmem, daemon).await
+    match settings.mkfserofs_image_method {
+        MkfsErofsImageMethod::OciStream => {
+            let fetcher = UpstreamFetcher::new(&args.work_dir)
+                .with_image_method(MkfsErofsImageMethod::OciStream);
+            if !fetcher.supports_oci_stream() {
+                return Err(
+                    "mkfserofs-image-method=OciStream requires mkfs.erofs with --oci support (erofs-utils >= 1.9)"
+                        .into(),
+                );
+            }
+
+            run_with_fetcher(args, pool, pmem, fetcher).await
+        }
+
+        MkfsErofsImageMethod::TarStream => {
+            let fetcher = UpstreamFetcher::new(&args.work_dir);
+
+            run_with_fetcher(args, pool, pmem, fetcher).await
+        }
+
+        MkfsErofsImageMethod::Lazy(gossip_settings) => {
+            let gossip = PeerGossip::start(&gossip_settings).await?;
+            let upstream = Arc::new(UpstreamFetcher::new(&args.work_dir));
+
+            match gossip_settings.transport {
+                PeerTransportMethod::Grpc => {
+                    let peer_addr: std::net::SocketAddr = gossip_settings.peer_addr.into();
+                    let listener = TcpListener::bind(peer_addr).await?;
+                    let peer_server = GrpcPeerServer::new(Arc::clone(&upstream));
+                    tokio::spawn(async move {
+                        if let Err(err) = peer_server.serve(listener).await {
+                            eprintln!("peer server exited with error: {err}");
+                        }
+                    });
+
+                    let fetcher = PeerFetcher::new(upstream, gossip, GrpcPeerTransport);
+
+                    run_with_fetcher(args, pool, pmem, fetcher).await
+                }
+            }
+        }
     }
 }

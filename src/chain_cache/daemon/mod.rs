@@ -2,6 +2,7 @@ pub mod admin;
 pub mod cache;
 pub mod fetcher;
 pub mod gossip;
+pub mod peer;
 pub mod server;
 pub mod settings;
 
@@ -11,9 +12,10 @@ pub use admin::{
 };
 pub use cache::{CachePolicy, LruCache, SecondTouchLru};
 pub use fetcher::{ChainFetcher, UpstreamFetcher};
-pub use gossip::PeerGossip;
+pub use gossip::{PeerGossip, PeerNode};
+pub use peer::{GrpcPeerServer, GrpcPeerTransport, PeerFetcher, PeerTransport};
 pub use server::VmControlServer;
-pub use settings::{DaemonSettings, GossipSettings, MkfsErofsImageMethod};
+pub use settings::{DaemonSettings, GossipSettings, MkfsErofsImageMethod, PeerTransportMethod};
 
 use std::sync::Arc;
 

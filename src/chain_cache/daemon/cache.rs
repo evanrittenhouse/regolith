@@ -1,3 +1,5 @@
+//! Caching policies for the chain cache.
+
 // TODO: consider chain length and total bytes as caching dimensions.
 
 use std::collections::{HashMap, HashSet};

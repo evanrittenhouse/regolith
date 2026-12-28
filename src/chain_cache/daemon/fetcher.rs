@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use flate2::read::GzDecoder;
 use oci_client::secrets::RegistryAuth;
@@ -25,7 +25,16 @@ pub trait ChainFetcher: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<PathBuf>, Error>> + Send;
 }
 
-type CoalescedFetchesMap = Mutex<HashMap<String, broadcast::Sender<Option<PathBuf>>>>;
+impl<F: ChainFetcher> ChainFetcher for Arc<F> {
+    fn fetch(
+        &self,
+        source: &OciLayerSource,
+    ) -> impl Future<Output = Result<Option<PathBuf>, Error>> + Send {
+        (**self).fetch(source)
+    }
+}
+
+pub(crate) type CoalescedFetchesMap = Mutex<HashMap<String, broadcast::Sender<Option<PathBuf>>>>;
 
 pub struct UpstreamFetcher {
     client: Client,
@@ -64,6 +73,15 @@ impl UpstreamFetcher {
         self.image_method = method;
 
         self
+    }
+
+    pub(crate) fn work_dir(&self) -> &Path {
+        &self.work_dir
+    }
+
+    pub(crate) fn erofs_path(&self, layer_digest: &str) -> PathBuf {
+        let stem = Self::sanitize_filename(layer_digest);
+        self.work_dir.join(format!("{stem}.erofs"))
     }
 
     /// Returns true if the configured `mkfs.erofs` binary advertises `--oci` support (`erofs-utils >= 1.9`).
@@ -170,47 +188,36 @@ impl UpstreamFetcher {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<PathBuf>, Error>>,
     {
-        let role = match self
-            .coalesced_fetches
-            .lock()
-            .unwrap()
-            .entry(layer_ref.to_owned())
+        coalesce_fetch(&self.coalesced_fetches, layer_ref, fetch_fn).await
+    }
+
+    async fn pull_tar_to_erofs(
+        &self,
+        reference: &Reference,
+        layer_ref: &str,
+        blob_path: &Path,
+        erofs_path: &Path,
+    ) -> Result<(), Error> {
+        self.client
+            .auth(reference, &self.auth, RegistryOperation::Pull)
+            .await
+            .map_err(|err| Error::Io(io::Error::other(format!("OCI auth failed: {err}"))))?;
+
         {
-            Entry::Occupied(entry) => FetchRole::Waiter(entry.get().subscribe()),
+            let mut out = tokio::fs::File::create(blob_path).await?;
 
-            Entry::Vacant(entry) => {
-                let (tx, _) = broadcast::channel(1);
-                entry.insert(tx.clone());
-                let guard = InflightGuard {
-                    fetches: &self.coalesced_fetches,
-                    key: layer_ref.to_owned(),
-                };
+            self.client
+                .pull_blob(reference, layer_ref, &mut out)
+                .await
+                .map_err(|err| {
+                    let _ = fs::remove_file(blob_path);
+                    Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
+                })?;
+        }
 
-                FetchRole::Leader(tx, guard)
-            }
-        };
-
-        let (tx, guard) = match role {
-            FetchRole::Waiter(mut rx) => {
-                let value = rx
-                    .recv()
-                    .await
-                    .map_err(|_| tonic::Status::internal("receiving fetch broadcast message"))?;
-
-                return Ok(value);
-            }
-            FetchRole::Leader(tx, guard) => (tx, guard),
-        };
-
-        let result = fetch_fn().await?;
-
-        // broadcast only sends messages sent after subscribe() is called. We drop the value before
-        // sending to guarantee that we can't subscribe() just after the send() is called - the
-        // subscribing thread would see Vacant instead.
-        drop(guard);
-        let _ = tx.send(result.clone());
-
-        Ok(result)
+        let convert_result = self.tar_blob_to_erofs(blob_path, erofs_path);
+        let _ = fs::remove_file(blob_path);
+        convert_result
     }
 }
 
@@ -227,37 +234,25 @@ impl ChainFetcher for UpstreamFetcher {
         let erofs_path = self.work_dir.join(format!("{stem}.erofs"));
         let layer_ref = source.layer_digest.as_str();
 
+        if erofs_path.exists() {
+            return Ok(Some(erofs_path));
+        }
+
         self.coalesce(layer_ref, || async {
-            match self.image_method {
+            if erofs_path.exists() {
+                return Ok(Some(erofs_path));
+            }
+
+            match &self.image_method {
                 MkfsErofsImageMethod::OciStream => {
                     self.oci_blob_to_erofs(&source.image_ref, layer_ref, &erofs_path)?;
 
                     Ok(Some(erofs_path))
                 }
 
-                MkfsErofsImageMethod::TarStream => {
-                    self.client
-                        .auth(&reference, &self.auth, RegistryOperation::Pull)
-                        .await
-                        .map_err(|err| {
-                            Error::Io(io::Error::other(format!("OCI auth failed: {err}")))
-                        })?;
-
-                    {
-                        let mut out = tokio::fs::File::create(&blob_path).await?;
-
-                        self.client
-                            .pull_blob(&reference, layer_ref, &mut out)
-                            .await
-                            .map_err(|err| {
-                                let _ = fs::remove_file(&blob_path);
-                                Error::Io(io::Error::other(format!("OCI blob pull failed: {err}")))
-                            })?;
-                    }
-
-                    let convert_result = self.tar_blob_to_erofs(&blob_path, &erofs_path);
-                    let _ = fs::remove_file(&blob_path);
-                    convert_result?;
+                MkfsErofsImageMethod::TarStream | MkfsErofsImageMethod::Lazy(_) => {
+                    self.pull_tar_to_erofs(&reference, layer_ref, &blob_path, &erofs_path)
+                        .await?;
 
                     Ok(Some(erofs_path))
                 }
@@ -265,6 +260,53 @@ impl ChainFetcher for UpstreamFetcher {
         })
         .await
     }
+}
+
+pub(crate) async fn coalesce_fetch<F, Fut>(
+    fetches: &CoalescedFetchesMap,
+    layer_ref: &str,
+    fetch_fn: F,
+) -> Result<Option<PathBuf>, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<PathBuf>, Error>>,
+{
+    let role = match fetches.lock().unwrap().entry(layer_ref.to_owned()) {
+        Entry::Occupied(entry) => FetchRole::Waiter(entry.get().subscribe()),
+
+        Entry::Vacant(entry) => {
+            let (tx, _) = broadcast::channel(1);
+            entry.insert(tx.clone());
+            let guard = InflightGuard {
+                fetches,
+                key: layer_ref.to_owned(),
+            };
+
+            FetchRole::Leader(tx, guard)
+        }
+    };
+
+    let (tx, guard) = match role {
+        FetchRole::Waiter(mut rx) => {
+            let value = rx
+                .recv()
+                .await
+                .map_err(|_| tonic::Status::internal("receiving fetch broadcast message"))?;
+
+            return Ok(value);
+        }
+        FetchRole::Leader(tx, guard) => (tx, guard),
+    };
+
+    let result = fetch_fn().await?;
+
+    // broadcast only sends messages sent after subscribe() is called. We drop the value before
+    // sending to guarantee that we can't subscribe() just after the send() is called - the
+    // subscribing thread would see Vacant instead.
+    drop(guard);
+    let _ = tx.send(result.clone());
+
+    Ok(result)
 }
 
 enum FetchRole<'a> {

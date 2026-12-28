@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package erofs.peer.v1;
+
+service PeerCache {
+  rpc FetchLayer(FetchLayerRequest) returns (stream LayerChunk);
+}
+
+message FetchLayerRequest {
+  string image_ref = 1;
+  string layer_digest = 2;
+}
+
+message LayerChunk {
+  bytes data = 1;
+}

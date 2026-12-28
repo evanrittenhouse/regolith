@@ -8,9 +8,10 @@ pub mod vmm_client;
 
 pub use chain_cache::{
     Admin, AdminClient, AdminService, AttachVmRequest, AttachVmResponse, CachePolicy, ChainFetcher,
-    DaemonSettings, GossipSettings, HostDaemon, LruCache, MkfsErofsImageMethod, PMEM_ALIGN_BYTES,
-    PeerGossip, PmemPool, ReleaseVmRequest, ReleaseVmResponse, SLAB_SIZE_BYTES, SecondTouchLru,
-    SharedPmem, UpstreamFetcher, VmControlServer, VmType,
+    DaemonSettings, GossipSettings, GrpcPeerServer, GrpcPeerTransport, HostDaemon, LruCache,
+    MkfsErofsImageMethod, PMEM_ALIGN_BYTES, PeerFetcher, PeerGossip, PeerNode, PeerTransport,
+    PeerTransportMethod, PmemPool, ReleaseVmRequest, ReleaseVmResponse, SLAB_SIZE_BYTES,
+    SecondTouchLru, SharedPmem, UpstreamFetcher, VmControlServer, VmType,
 };
 pub use error::Error;
 pub use snapshotter::{

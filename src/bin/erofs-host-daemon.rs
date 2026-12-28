@@ -7,7 +7,8 @@ use std::sync::Arc;
 use clap::Parser;
 use erofs_layer_share::{
     Admin, AdminService, AttachVmRequest, CachePolicy, ChainFetcher, DaemonSettings, HostDaemon,
-    LruCache, MkfsErofsImageMethod, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
+    LruCache, MkfsErofsImageMethod, PeerGossip, PmemPool, SecondTouchLru, SharedPmem,
+    UpstreamFetcher, VmType,
 };
 use tokio::net::UnixListener;
 use tonic::Request;
@@ -123,15 +124,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&args.work_dir)?;
 
     let pool = Arc::new(PmemPool::create(&args.pool, pool_size_bytes)?);
-    let fetcher =
-        UpstreamFetcher::new(&args.work_dir).with_image_method(settings.mkfserofs_image_method);
-    if settings.mkfserofs_image_method == MkfsErofsImageMethod::OciStream
-        && !fetcher.supports_oci_stream()
-    {
-        return Err(
-            "mkfserofs-image-method=OciStream requires mkfs.erofs with --oci support (erofs-utils >= 1.9)"
-                .into(),
-        );
+    let mut fetcher = UpstreamFetcher::new(&args.work_dir)
+        .with_image_method(settings.mkfserofs_image_method.clone());
+
+    match &settings.mkfserofs_image_method {
+        MkfsErofsImageMethod::OciStream if !fetcher.supports_oci_stream() => {
+            return Err(
+                "mkfserofs-image-method=OciStream requires mkfs.erofs with --oci support (erofs-utils >= 1.9)"
+                    .into(),
+            );
+        }
+        MkfsErofsImageMethod::Lazy(gossip_settings) => {
+            let gossip = PeerGossip::start(gossip_settings).await?;
+            fetcher = fetcher.with_gossip(gossip);
+        }
+        _ => {}
     }
 
     let pmem = SharedPmem::try_new(&args.pmem_id, &args.pool)?;

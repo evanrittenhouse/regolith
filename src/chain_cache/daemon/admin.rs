@@ -335,7 +335,7 @@ mod tests {
         let guest = ControlPlaneClient::connect(&control_sock).await.unwrap();
         let lease = guest
             .acquire_chain_lease(AcquireChainLeaseRequest {
-                chain_id: "sha256:base".into(),
+                layer_digest: "sha256:base".into(),
                 source: None,
             })
             .await

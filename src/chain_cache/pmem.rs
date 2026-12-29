@@ -361,7 +361,7 @@ impl PmemPool {
 
         Some(ChainLease {
             lease_id,
-            chain_id: chain_id.to_owned(),
+            layer_digest: chain_id.to_owned(),
             size_bytes,
             segments,
         })

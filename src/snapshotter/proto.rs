@@ -100,11 +100,11 @@ impl From<pb::LinearSegment> for LinearSegment {
     }
 }
 
-/// Host-issued lease granting a microVM read-only access to a `ChainID` in the `pmem` pool.
+/// Host-issued lease granting a microVM read-only access to a layer in the `pmem` pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainLease {
     pub lease_id: String,
-    pub chain_id: String,
+    pub layer_digest: String,
     pub size_bytes: u64,
     pub segments: Vec<LinearSegment>,
 }
@@ -115,8 +115,10 @@ impl ChainLease {
         if self.lease_id.is_empty() {
             return Err(Error::InvalidLease("lease_id must not be empty".into()));
         }
-        if self.chain_id.is_empty() {
-            return Err(Error::InvalidLease("chain_id must not be empty".into()));
+        if self.layer_digest.is_empty() {
+            return Err(Error::InvalidLease(
+                "layer_digest must not be empty".into(),
+            ));
         }
         if self.size_bytes == 0 {
             return Err(Error::InvalidLease("size_bytes must be > 0".into()));
@@ -166,7 +168,7 @@ impl From<ChainLease> for pb::ChainLease {
     fn from(lease: ChainLease) -> Self {
         Self {
             lease_id: lease.lease_id,
-            chain_id: lease.chain_id,
+            layer_digest: lease.layer_digest,
             size_bytes: lease.size_bytes,
             segments: lease.segments.into_iter().map(Into::into).collect(),
         }
@@ -177,7 +179,7 @@ impl From<pb::ChainLease> for ChainLease {
     fn from(lease: pb::ChainLease) -> Self {
         Self {
             lease_id: lease.lease_id,
-            chain_id: lease.chain_id,
+            layer_digest: lease.layer_digest,
             size_bytes: lease.size_bytes,
             segments: lease.segments.into_iter().map(Into::into).collect(),
         }
@@ -422,7 +424,7 @@ mod tests {
     fn formats_multi_segment_dm_linear_table() {
         let lease = ChainLease {
             lease_id: "lease-1".into(),
-            chain_id: "sha256:abc".into(),
+            layer_digest: "sha256:abc".into(),
             size_bytes: 5 * 1024 * 1024,
             segments: vec![
                 LinearSegment {
@@ -456,7 +458,7 @@ mod tests {
 
         let gap_lease = ChainLease {
             lease_id: "lease-1".into(),
-            chain_id: "sha256:abc".into(),
+            layer_digest: "sha256:abc".into(),
             size_bytes: 4096,
             segments: vec![
                 LinearSegment {

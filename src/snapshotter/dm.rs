@@ -196,7 +196,7 @@ mod tests {
     fn plans_multi_segment_dm_linear_device() {
         let lease = ChainLease {
             lease_id: "vm-1:lease/7".into(),
-            chain_id: "sha256:base".into(),
+            layer_digest: "sha256:base".into(),
             size_bytes: 4 * 1024 * 1024,
             segments: vec![
                 LinearSegment {
@@ -225,7 +225,7 @@ mod tests {
     fn truncates_long_device_names_to_dm_limit() {
         let lease = ChainLease {
             lease_id: "a".repeat(200),
-            chain_id: "sha256:base".into(),
+            layer_digest: "sha256:base".into(),
             size_bytes: 4096,
             segments: vec![LinearSegment {
                 logical_start_sector: 0,
@@ -242,7 +242,7 @@ mod tests {
     fn rejects_empty_backing_device_path() {
         let lease = ChainLease {
             lease_id: "vm-1-1".into(),
-            chain_id: "sha256:base".into(),
+            layer_digest: "sha256:base".into(),
             size_bytes: 4096,
             segments: vec![LinearSegment {
                 logical_start_sector: 0,

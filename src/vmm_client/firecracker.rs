@@ -361,7 +361,7 @@ mod tests {
             .unwrap();
         let lease = guest
             .acquire_chain_lease(AcquireChainLeaseRequest {
-                chain_id: "sha256:base".into(),
+                layer_digest: "sha256:base".into(),
                 source: None,
             })
             .await
@@ -369,7 +369,7 @@ mod tests {
             .lease
             .unwrap();
         assert_eq!(lease.lease_id, "vm-1-1");
-        assert_eq!(lease.chain_id, "sha256:base");
+        assert_eq!(lease.layer_digest, "sha256:base");
         drop(guest);
         ctrl_task.abort();
     }

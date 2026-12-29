@@ -121,13 +121,13 @@ impl RegolithSnapshotter {
         self
     }
 
-    pub async fn request_chain(
+    pub async fn request_layer(
         &self,
-        chain_id: &str,
+        layer_digest: &str,
         source: Option<OciLayerSource>,
     ) -> Result<Option<ChainLease>, Error> {
         let req = AcquireChainLeaseRequest {
-            chain_id: chain_id.to_owned(),
+            layer_digest: layer_digest.to_owned(),
             source,
         };
 
@@ -214,16 +214,19 @@ impl RegolithSnapshotter {
     /// pools' backing blocks, then mount it as EROFS and dax=always.
     async fn mount_chain_snapshot(
         &self,
-        chain_id: &str,
+        snapshot_ref: &str,
+        layer_digest: &str,
         parent: &str,
         labels: HashMap<String, String>,
         source: Option<OciLayerSource>,
     ) -> Result<(), tonic::Status> {
         let lease = self
-            .request_chain(chain_id, source)
+            .request_layer(layer_digest, source)
             .await
             .map_err(|err| tonic::Status::internal(err.to_string()))?
-            .ok_or_else(|| tonic::Status::not_found(format!("chain {chain_id} not found")))?;
+            .ok_or_else(|| {
+                tonic::Status::not_found(format!("layer {layer_digest} not found"))
+            })?;
 
         // !!! TODO !!! reuse dm-linear devices rather than creating new ones each time.
         let device = DmLinearDevice::create(&lease, &self.pmem_device)
@@ -238,10 +241,10 @@ impl RegolithSnapshotter {
 
         let now = SystemTime::now();
         self.snapshots.lock().unwrap().insert(
-            chain_id.to_owned(),
+            snapshot_ref.to_owned(),
             SnapshotRecord {
                 kind: SnapshotKind::Committed,
-                name: chain_id.to_owned(),
+                name: snapshot_ref.to_owned(),
                 parent: parent.to_string(),
                 labels,
                 created_at: now,
@@ -320,13 +323,18 @@ impl Snapshotter for RegolithSnapshotter {
             .map(String::as_str)
             .filter(|id| !id.is_empty());
 
+        let layer_digest = labels
+            .get(CRI_LAYER_DIGEST_LABEL)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+
         let source = match (
             labels.get(CRI_IMAGE_REF_LABEL).filter(|s| !s.is_empty()),
-            labels.get(CRI_LAYER_DIGEST_LABEL).filter(|s| !s.is_empty()),
+            layer_digest,
         ) {
             (Some(image_ref), Some(layer_digest)) => Some(OciLayerSource {
                 image_ref: image_ref.clone(),
-                layer_digest: layer_digest.clone(),
+                layer_digest: layer_digest.to_owned(),
             }),
             _ => None,
         };
@@ -341,10 +349,22 @@ impl Snapshotter for RegolithSnapshotter {
                 return Err(tonic::Status::already_exists(target_ref));
             }
 
-            // Check if other microVMs on the machine have hit this chain.
-            let res = self
-                .mount_chain_snapshot(target_ref, &parent, labels.clone(), source)
-                .await;
+            // Check if other microVMs on the machine have hit this layer.
+            let res = match layer_digest {
+                Some(layer_digest) => {
+                    self.mount_chain_snapshot(
+                        target_ref,
+                        layer_digest,
+                        &parent,
+                        labels.clone(),
+                        source,
+                    )
+                    .await
+                }
+                None => Err(tonic::Status::not_found(format!(
+                    "missing layer digest for {target_ref}"
+                ))),
+            };
 
             match res {
                 // We acquired a new lease from the host cache.
@@ -704,15 +724,15 @@ mod tests {
             .await
             .unwrap();
 
-        let miss = snapshotter.request_chain("sha256:missing", None).await;
+        let miss = snapshotter.request_layer("sha256:missing", None).await;
         assert!(miss.is_err());
 
         let hit = snapshotter
-            .request_chain("sha256:base", None)
+            .request_layer("sha256:base", None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(hit.chain_id, "sha256:base");
+        assert_eq!(hit.layer_digest, "sha256:base");
         assert_eq!(hit.to_dm_table("/dev/pmem0"), "0 8 linear /dev/pmem0 0");
 
         drop(snapshotter);

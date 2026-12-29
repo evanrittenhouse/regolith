@@ -174,7 +174,7 @@ mod tests {
 
         let miss = client
             .acquire_chain_lease(AcquireChainLeaseRequest {
-                chain_id: "sha256:missing".into(),
+                layer_digest: "sha256:missing".into(),
                 source: None,
             })
             .await
@@ -183,7 +183,7 @@ mod tests {
 
         let lease: crate::snapshotter::ChainLease = client
             .acquire_chain_lease(AcquireChainLeaseRequest {
-                chain_id: "sha256:base-layer".into(),
+                layer_digest: "sha256:base-layer".into(),
                 source: None,
             })
             .await
@@ -192,7 +192,7 @@ mod tests {
             .unwrap()
             .into();
         assert_eq!(lease.lease_id, "vm-42-1");
-        assert_eq!(lease.chain_id, "sha256:base-layer");
+        assert_eq!(lease.layer_digest, "sha256:base-layer");
         assert_eq!(
             lease.segments,
             vec![LinearSegment {

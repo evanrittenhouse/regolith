@@ -80,15 +80,22 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
         vm_id: &str,
         request: AcquireChainLeaseRequest,
     ) -> Result<AcquireChainLeaseResponse, Status> {
-        let AcquireChainLeaseRequest { chain_id, source } = request;
+        let AcquireChainLeaseRequest {
+            layer_digest,
+            source,
+        } = request;
 
-        if let Some(lease) = self.pool.acquire_lease(vm_id, &chain_id) {
+        if layer_digest.is_empty() {
+            return Err(Status::invalid_argument("layer_digest must not be empty"));
+        }
+
+        if let Some(lease) = self.pool.acquire_lease(vm_id, &layer_digest) {
             cache_metrics::cache_hits_total().inc();
-            self.cache.record_access(&chain_id);
+            self.cache.record_access(&layer_digest);
             log::debug!(
-                "acquired chain lease from cache";
+                "acquired layer lease from cache";
                 "vm_id" => vm_id,
-                "chain_id" => &chain_id,
+                "layer_digest" => &layer_digest,
                 "lease_id" => &lease.lease_id,
                 "size_bytes" => lease.size_bytes,
             );
@@ -102,66 +109,66 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
 
         let Some(source) = source else {
             log::debug!(
-                "rejected chain lease acquisition: missing source";
+                "rejected layer lease acquisition: missing source";
                 "vm_id" => vm_id,
-                "chain_id" => &chain_id,
+                "layer_digest" => &layer_digest,
             );
 
             return Err(Status::invalid_argument(
-                "chain ID is not found and no source provided",
+                "layer digest is not found and no source provided",
             ));
         };
 
         if !self.cache.should_admit(
-            &chain_id,
+            &layer_digest,
             self.pool.free_slab_count(),
             self.pool.total_slab_count(),
         ) {
             log::debug!(
-                "rejected chain lease acquisition: not admitted by cache policy";
+                "rejected layer lease acquisition: not admitted by cache policy";
                 "vm_id" => vm_id,
-                "chain_id" => &chain_id,
+                "layer_digest" => &layer_digest,
             );
 
-            return Err(Status::not_found(chain_id));
+            return Err(Status::not_found(layer_digest));
         }
 
         let erofs_path = match self.fetcher.fetch(&source).await {
             Ok(Some(path)) => path,
             Ok(None) => {
                 log::debug!(
-                    "chain lease acquisition miss: layer not found";
+                    "layer lease acquisition miss: layer not found";
                     "vm_id" => vm_id,
-                    "chain_id" => &chain_id,
+                    "layer_digest" => &layer_digest,
                 );
 
-                return Err(Status::not_found(chain_id));
+                return Err(Status::not_found(layer_digest));
             }
             Err(err) => return Err(Status::internal(err.to_string())),
         };
 
-        if let Err(err) = self.insert_with_eviction(&chain_id, &erofs_path) {
+        if let Err(err) = self.insert_with_eviction(&layer_digest, &erofs_path) {
             if matches!(err, Error::PoolExhausted { .. }) {
                 log::debug!(
-                    "rejected chain lease acquisition: pool exhausted";
+                    "rejected layer lease acquisition: pool exhausted";
                     "vm_id" => vm_id,
-                    "chain_id" => &chain_id,
+                    "layer_digest" => &layer_digest,
                 );
 
-                return Err(Status::not_found(chain_id));
+                return Err(Status::not_found(layer_digest));
             }
 
             return Err(Status::internal(err.to_string()));
         }
 
-        self.cache.record_access(&chain_id);
+        self.cache.record_access(&layer_digest);
 
-        match self.pool.acquire_lease(vm_id, &chain_id) {
+        match self.pool.acquire_lease(vm_id, &layer_digest) {
             Some(lease) => {
                 log::debug!(
-                    "acquired chain lease after fetch";
+                    "acquired layer lease after fetch";
                     "vm_id" => vm_id,
-                    "chain_id" => &chain_id,
+                    "layer_digest" => &layer_digest,
                     "lease_id" => &lease.lease_id,
                     "size_bytes" => lease.size_bytes,
                 );
@@ -170,7 +177,7 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
                     lease: Some(lease.into()),
                 })
             }
-            None => Err(Status::not_found(chain_id)),
+            None => Err(Status::not_found(layer_digest)),
         }
     }
 
@@ -316,16 +323,16 @@ mod tests {
         };
 
         let first = snapshotter
-            .request_chain("sha256:cold-base", Some(source.clone()))
+            .request_layer("sha256:cold-digest", Some(source.clone()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(first.chain_id, "sha256:cold-base");
+        assert_eq!(first.layer_digest, "sha256:cold-digest");
         assert_eq!(first.to_dm_table("/dev/pmem0"), "0 8 linear /dev/pmem0 0");
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 1);
 
         let second = snapshotter
-            .request_chain("sha256:cold-base", Some(source))
+            .request_layer("sha256:cold-digest", Some(source))
             .await
             .unwrap()
             .unwrap();
@@ -333,8 +340,8 @@ mod tests {
         assert_eq!(daemon.fetcher.fetch_count.load(Ordering::SeqCst), 1);
 
         let miss = snapshotter
-            .request_chain(
-                "sha256:unknown",
+            .request_layer(
+                "sha256:missing-digest",
                 Some(OciLayerSource {
                     image_ref: "docker.io/library/ubuntu:24.04".into(),
                     layer_digest: "sha256:missing-digest".into(),
@@ -386,7 +393,7 @@ mod tests {
             .acquire_chain_lease(
                 "vm-1",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-a".into(),
+                    layer_digest: "d-a".into(),
                     source: src("d-a"),
                 },
             )
@@ -399,7 +406,7 @@ mod tests {
             .acquire_chain_lease(
                 "vm-1",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-b".into(),
+                    layer_digest: "d-b".into(),
                     source: src("d-b"),
                 },
             )
@@ -424,7 +431,7 @@ mod tests {
             .acquire_chain_lease(
                 "vm-2",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-c".into(),
+                    layer_digest: "d-c".into(),
                     source: src("d-c"),
                 },
             )
@@ -432,12 +439,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(rejected.code(), tonic::Code::NotFound);
 
-        // Second request for C admits it by evicting unleased LRU chain A (leaving leased B intact).
+        // Second request for C admits it by evicting unleased LRU layer A (leaving leased B intact).
         let lease_c = daemon
             .acquire_chain_lease(
                 "vm-2",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-c".into(),
+                    layer_digest: "d-c".into(),
                     source: src("d-c"),
                 },
             )
@@ -445,9 +452,9 @@ mod tests {
             .unwrap()
             .lease
             .unwrap();
-        assert_eq!(lease_c.chain_id, "c-c");
-        assert!(pool.acquire_lease("vm-3", "c-a").is_none());
-        assert!(pool.acquire_lease("vm-3", "c-b").is_some());
+        assert_eq!(lease_c.layer_digest, "d-c");
+        assert!(pool.acquire_lease("vm-3", "d-a").is_none());
+        assert!(pool.acquire_lease("vm-3", "d-b").is_some());
     }
 
     #[tokio::test]
@@ -483,26 +490,26 @@ mod tests {
             .acquire_chain_lease(
                 "vm-1",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-a".into(),
+                    layer_digest: "d-a".into(),
                     source: src("d-a"),
                 },
             )
             .await
             .unwrap();
 
-        // Pool is full and c-a is actively leased: c-b must fall back without evicting c-a.
+        // Pool is full and d-a is actively leased: d-b must fall back without evicting d-a.
         let rejected = daemon
             .acquire_chain_lease(
                 "vm-2",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-b".into(),
+                    layer_digest: "d-b".into(),
                     source: src("d-b"),
                 },
             )
             .await
             .unwrap_err();
         assert_eq!(rejected.code(), tonic::Code::NotFound);
-        assert!(pool.acquire_lease("vm-3", "c-a").is_some());
+        assert!(pool.acquire_lease("vm-3", "d-a").is_some());
     }
 
     #[tokio::test]
@@ -544,7 +551,7 @@ mod tests {
             .acquire_chain_lease(
                 "vm-1",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-a".into(),
+                    layer_digest: "d-a".into(),
                     source: src("d-a"),
                 },
             )
@@ -554,19 +561,19 @@ mod tests {
             .acquire_chain_lease(
                 "vm-1",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-b".into(),
+                    layer_digest: "d-b".into(),
                     source: src("d-b"),
                 },
             )
             .await
             .unwrap();
 
-        // Hit c-a again so c-b becomes the LRU victim, then release all leases.
+        // Hit d-a again so d-b becomes the LRU victim, then release all leases.
         let lease_a2 = daemon
             .acquire_chain_lease(
                 "vm-2",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-a".into(),
+                    layer_digest: "d-a".into(),
                     source: src("d-a"),
                 },
             )
@@ -576,35 +583,35 @@ mod tests {
         assert_eq!(daemon.release_vm("vm-2"), 1);
         let _ = (lease_a, lease_b, lease_a2);
 
-        // Inserting c-c must evict c-b (LRU) while keeping c-a.
+        // Inserting d-c must evict d-b (LRU) while keeping d-a.
         daemon
             .acquire_chain_lease(
                 "vm-3",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-c".into(),
+                    layer_digest: "d-c".into(),
                     source: src("d-c"),
                 },
             )
             .await
             .unwrap();
-        assert!(pool.acquire_lease("vm-check", "c-b").is_none());
-        assert!(pool.acquire_lease("vm-check", "c-a").is_some());
+        assert!(pool.acquire_lease("vm-check", "d-b").is_none());
+        assert!(pool.acquire_lease("vm-check", "d-a").is_some());
         assert_eq!(daemon.release_vm("vm-3"), 1);
         assert_eq!(daemon.release_vm("vm-check"), 1);
 
-        // Inserting a 2-slab chain evicts both c-a and c-c.
+        // Inserting a 2-slab layer evicts both d-a and d-c.
         daemon
             .acquire_chain_lease(
                 "vm-4",
                 AcquireChainLeaseRequest {
-                    chain_id: "c-big".into(),
+                    layer_digest: "d-big".into(),
                     source: src("d-big"),
                 },
             )
             .await
             .unwrap();
         assert_eq!(pool.free_slab_count(), 0);
-        assert!(pool.acquire_lease("vm-check", "c-a").is_none());
-        assert!(pool.acquire_lease("vm-check", "c-c").is_none());
+        assert!(pool.acquire_lease("vm-check", "d-a").is_none());
+        assert!(pool.acquire_lease("vm-check", "d-c").is_none());
     }
 }

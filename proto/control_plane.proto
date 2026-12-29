@@ -20,13 +20,13 @@ message LinearSegment {
 
 message ChainLease {
   string lease_id = 1;
-  string chain_id = 2;
+  string layer_digest = 2;
   uint64 size_bytes = 3;
   repeated LinearSegment segments = 4;
 }
 
 message AcquireChainLeaseRequest {
-  string chain_id = 1;
+  string layer_digest = 1;
   optional OciLayerSource source = 2;
 }
 

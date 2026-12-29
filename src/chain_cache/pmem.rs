@@ -441,21 +441,24 @@ impl PmemPool {
         }
 
         let max_read = (buf.len() as u64).min(lease.size_bytes - offset) as usize;
-        for seg in &lease.segments {
-            let seg_start = seg.logical_start_sector * SECTOR_SIZE;
-            let seg_len = seg.sector_count * SECTOR_SIZE;
-            let seg_end = seg_start + seg_len;
+        let idx = lease
+            .segments
+            .partition_point(|seg| (seg.logical_start_sector + seg.sector_count) * SECTOR_SIZE <= offset);
+        let Some(seg) = lease.segments.get(idx) else {
+            return Ok(0);
+        };
 
-            if offset >= seg_start && offset < seg_end {
-                let in_seg = offset - seg_start;
-                let phys_offset = seg.physical_start_sector * SECTOR_SIZE + in_seg;
-                let to_read = max_read.min((seg_len - in_seg) as usize);
-
-                return self.file.read_at(&mut buf[..to_read], phys_offset);
-            }
+        let seg_start = seg.logical_start_sector * SECTOR_SIZE;
+        let seg_len = seg.sector_count * SECTOR_SIZE;
+        if offset < seg_start {
+            return Ok(0);
         }
 
-        Ok(0)
+        let in_seg = offset - seg_start;
+        let phys_offset = seg.physical_start_sector * SECTOR_SIZE + in_seg;
+        let to_read = max_read.min((seg_len - in_seg) as usize);
+
+        self.file.read_at(&mut buf[..to_read], phys_offset)
     }
 
     /// Removes `chain_id` from the pool, returning `true` if its slabs were reclaimed immediately

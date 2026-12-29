@@ -147,7 +147,10 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
             Err(err) => return Err(Status::internal(err.to_string())),
         };
 
-        if let Err(err) = self.insert_with_eviction(&layer_digest, &erofs_path) {
+        let insert_result = self.insert_with_eviction(&layer_digest, &erofs_path);
+        let _ = std::fs::remove_file(&erofs_path);
+
+        if let Err(err) = insert_result {
             if matches!(err, Error::PoolExhausted { .. }) {
                 log::debug!(
                     "rejected layer lease acquisition: pool exhausted";

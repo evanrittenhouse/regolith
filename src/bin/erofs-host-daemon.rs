@@ -186,7 +186,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 PeerTransportMethod::Grpc => {
                     let peer_addr: std::net::SocketAddr = gossip_settings.peer_addr.into();
                     let listener = TcpListener::bind(peer_addr).await?;
-                    let peer_server = GrpcPeerServer::new(Arc::clone(&upstream));
+                    let peer_server =
+                        GrpcPeerServer::new(Arc::clone(&pool), Arc::clone(&upstream));
                     tokio::spawn(async move {
                         if let Err(err) = peer_server.serve(listener).await {
                             eprintln!("peer server exited with error: {err}");

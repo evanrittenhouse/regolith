@@ -249,6 +249,11 @@ impl PmemPool {
         chain_id: impl Into<String>,
         erofs_path: impl AsRef<Path>,
     ) -> Result<Vec<LinearSegment>, Error> {
+        let chain_id = chain_id.into();
+        if let Some(existing) = self.state.lock().unwrap().chains.get(&chain_id) {
+            return Ok(existing.segments.clone());
+        }
+
         let mut src = File::open(erofs_path)?;
         let size_bytes = src.metadata()?.len();
 
@@ -420,6 +425,37 @@ impl PmemPool {
         }
 
         released_count
+    }
+
+    /// Reads up to `buf.len()` bytes from a leased layer at logical byte `offset`.
+    ///
+    /// Returns `Ok(0)` once `offset >= lease.size_bytes`.
+    pub fn read_lease_at(
+        &self,
+        lease: &ChainLease,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        if offset >= lease.size_bytes || buf.is_empty() {
+            return Ok(0);
+        }
+
+        let max_read = (buf.len() as u64).min(lease.size_bytes - offset) as usize;
+        for seg in &lease.segments {
+            let seg_start = seg.logical_start_sector * SECTOR_SIZE;
+            let seg_len = seg.sector_count * SECTOR_SIZE;
+            let seg_end = seg_start + seg_len;
+
+            if offset >= seg_start && offset < seg_end {
+                let in_seg = offset - seg_start;
+                let phys_offset = seg.physical_start_sector * SECTOR_SIZE + in_seg;
+                let to_read = max_read.min((seg_len - in_seg) as usize);
+
+                return self.file.read_at(&mut buf[..to_read], phys_offset);
+            }
+        }
+
+        Ok(0)
     }
 
     /// Removes `chain_id` from the pool, returning `true` if its slabs were reclaimed immediately

@@ -276,15 +276,7 @@ impl ChainFetcher for UpstreamFetcher {
         let erofs_path = self.work_dir.join(format!("{stem}.erofs"));
         let layer_ref = source.layer_digest.as_str();
 
-        if erofs_path.exists() {
-            return Ok(Some(erofs_path));
-        }
-
         self.coalesce(layer_ref, || async {
-            if erofs_path.exists() {
-                return Ok(Some(erofs_path));
-            }
-
             match &self.image_method {
                 MkfsErofsImageMethod::OciStream => {
                     self.oci_blob_to_erofs(&source.image_ref, layer_ref, &erofs_path)?;

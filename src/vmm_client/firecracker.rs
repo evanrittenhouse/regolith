@@ -226,6 +226,10 @@ mod tests {
     struct NoopFetcher;
 
     impl ChainFetcher for NoopFetcher {
+        fn latency_hist(&self) -> foundations::telemetry::metrics::TimeHistogram {
+            foundations::telemetry::metrics::TimeHistogram::new(std::iter::empty())
+        }
+
         async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             Ok(None)
         }

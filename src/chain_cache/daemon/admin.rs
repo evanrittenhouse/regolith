@@ -3,6 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use foundations::telemetry::log;
+use foundations::telemetry::metrics::{Gauge, metrics};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -24,6 +26,12 @@ pub use pb::{
     AttachVmRequest, AttachVmResponse, ReleaseVmRequest, ReleaseVmResponse, VmType,
     admin_client::AdminClient, admin_server::Admin, admin_server::AdminServer as GrpcAdminServer,
 };
+
+#[metrics]
+pub mod admin_metrics {
+    /// Current number of microVMs attached to the host daemon.
+    pub fn attached_vms() -> Gauge;
+}
 
 struct AttachedVm {
     shutdown: Option<oneshot::Sender<()>>,
@@ -124,7 +132,16 @@ impl<F: ChainFetcher, C: CachePolicy> Admin for AdminService<F, C> {
             return Err(Status::internal(err.to_string()));
         }
 
-        self.vms.lock().unwrap().insert(
+        log::debug!(
+            "attached VM";
+            "vm_id" => &req.vm_id,
+            "api_socket" => &req.api_socket,
+            "vsock_uds" => &req.vsock_uds,
+            "start_vm" => req.start_vm,
+        );
+
+        let mut vms = self.vms.lock().unwrap();
+        vms.insert(
             req.vm_id,
             AttachedVm {
                 shutdown: Some(shutdown_tx),
@@ -132,6 +149,7 @@ impl<F: ChainFetcher, C: CachePolicy> Admin for AdminService<F, C> {
                 task,
             },
         );
+        admin_metrics::attached_vms().set(vms.len() as u64);
 
         Ok(Response::new(AttachVmResponse {}))
     }
@@ -145,7 +163,12 @@ impl<F: ChainFetcher, C: CachePolicy> Admin for AdminService<F, C> {
             return Err(Status::invalid_argument("vm_id must not be empty"));
         }
 
-        let attached = self.vms.lock().unwrap().remove(&vm_id);
+        let attached = {
+            let mut vms = self.vms.lock().unwrap();
+            let removed = vms.remove(&vm_id);
+            admin_metrics::attached_vms().set(vms.len() as u64);
+            removed
+        };
         if let Some(mut vm) = attached {
             if let Some(tx) = vm.shutdown.take() {
                 let _ = tx.send(());
@@ -155,6 +178,12 @@ impl<F: ChainFetcher, C: CachePolicy> Admin for AdminService<F, C> {
         }
 
         let released_leases = self.daemon.release_vm(&vm_id) as u64;
+
+        log::debug!(
+            "released VM";
+            "vm_id" => &vm_id,
+            "released_leases" => released_leases,
+        );
 
         Ok(Response::new(ReleaseVmResponse { released_leases }))
     }
@@ -211,6 +240,10 @@ mod tests {
     struct NoopFetcher;
 
     impl ChainFetcher for NoopFetcher {
+        fn latency_hist(&self) -> foundations::telemetry::metrics::TimeHistogram {
+            foundations::telemetry::metrics::TimeHistogram::new(std::iter::empty())
+        }
+
         async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             Ok(None)
         }

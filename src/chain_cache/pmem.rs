@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use foundations::telemetry::metrics::{Gauge, metrics};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -25,6 +26,18 @@ pub const PMEM_ALIGN_BYTES: u64 = 2 * 1024 * 1024;
 pub const SLAB_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 
 const SLAB_SIZE_SECTORS: u64 = SLAB_SIZE_BYTES / SECTOR_SIZE;
+
+#[metrics]
+pub mod pmem_metrics {
+    /// Physical bytes allocated on disk for the sparse `pmem` backing file (`st_blocks * 512`).
+    pub fn backing_file_physical_bytes() -> Gauge;
+
+    /// Logical bytes reserved by allocated slabs in the `pmem` pool.
+    pub fn backing_file_logical_bytes() -> Gauge;
+
+    /// Current number of active chain leases across all VMs.
+    pub fn active_leases() -> Gauge;
+}
 
 /// Host-side EROFS pool file shared read-only across Firecracker microVMs via `virtio-pmem`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -181,7 +194,7 @@ impl PmemPool {
         let total_slabs = capacity_bytes / SLAB_SIZE_BYTES;
         let free_slabs = (0..total_slabs).collect();
 
-        Ok(Self {
+        let pool = Self {
             path,
             capacity_bytes,
             file,
@@ -191,7 +204,11 @@ impl PmemPool {
                 leases: HashMap::new(),
                 next_lease_seq: 1,
             }),
-        })
+        };
+        pool.record_size_metrics(total_slabs as usize);
+        pmem_metrics::active_leases().set(0);
+
+        Ok(pool)
     }
 
     pub fn path(&self) -> &Path {
@@ -278,9 +295,7 @@ impl PmemPool {
         };
 
         if let Err(err) = self.write_data_to_slabs(reader, &allocated_slabs, size_bytes) {
-            self.reclaim_slabs(&allocated_slabs);
-            let mut state = self.state.lock().unwrap();
-            state.free_slabs.extend(allocated_slabs);
+            self.reclaim_and_release_slabs(allocated_slabs);
 
             return Err(err);
         }
@@ -291,12 +306,7 @@ impl PmemPool {
         if let Some(existing) = state.chains.get(&chain_id) {
             let existing_segments = existing.segments.clone();
             drop(state);
-            self.reclaim_slabs(&allocated_slabs);
-            self.state
-                .lock()
-                .unwrap()
-                .free_slabs
-                .extend(allocated_slabs);
+            self.reclaim_and_release_slabs(allocated_slabs);
 
             return Ok(existing_segments);
         }
@@ -311,6 +321,9 @@ impl PmemPool {
                 evict_on_release: false,
             },
         );
+        let free_slabs = state.free_slabs.len();
+        drop(state);
+        self.record_size_metrics(free_slabs);
 
         Ok(segments)
     }
@@ -344,6 +357,7 @@ impl PmemPool {
                 chain_id: chain_id.to_owned(),
             },
         );
+        pmem_metrics::active_leases().set(state.leases.len() as u64);
 
         Some(ChainLease {
             lease_id,
@@ -367,12 +381,12 @@ impl PmemPool {
             }
 
             let record = state.leases.remove(lease_id).unwrap();
+            pmem_metrics::active_leases().set(state.leases.len() as u64);
             state.detach_lease_from_chain(&record.chain_id, lease_id)
         };
 
         if let Some(slabs) = reclaimed {
-            self.reclaim_slabs(&slabs);
-            self.state.lock().unwrap().free_slabs.extend(slabs);
+            self.reclaim_and_release_slabs(slabs);
         }
 
         Ok(())
@@ -396,17 +410,13 @@ impl PmemPool {
                     reclaimed.extend(slabs);
                 }
             }
+            pmem_metrics::active_leases().set(state.leases.len() as u64);
 
             (vm_leases.len(), reclaimed)
         };
 
         if !reclaimed_slabs.is_empty() {
-            self.reclaim_slabs(&reclaimed_slabs);
-            self.state
-                .lock()
-                .unwrap()
-                .free_slabs
-                .extend(reclaimed_slabs);
+            self.reclaim_and_release_slabs(reclaimed_slabs);
         }
 
         released_count
@@ -418,8 +428,7 @@ impl PmemPool {
         let reclaimed = self.state.lock().unwrap().request_chain_removal(chain_id)?;
 
         if let Some(slabs) = reclaimed {
-            self.reclaim_slabs(&slabs);
-            self.state.lock().unwrap().free_slabs.extend(slabs);
+            self.reclaim_and_release_slabs(slabs);
 
             Ok(true)
         } else {
@@ -462,10 +471,31 @@ impl PmemPool {
         Ok(())
     }
 
+    fn reclaim_and_release_slabs(&self, slabs: Vec<u64>) {
+        self.reclaim_slabs(&slabs);
+        let free_slabs = {
+            let mut state = self.state.lock().unwrap();
+            state.free_slabs.extend(slabs);
+            state.free_slabs.len()
+        };
+        self.record_size_metrics(free_slabs);
+    }
+
     fn reclaim_slabs(&self, slabs: &[u64]) {
         for &slab_idx in slabs {
             let offset = slab_idx * SLAB_SIZE_BYTES;
             let _ = punch_hole(&self.file, offset, SLAB_SIZE_BYTES);
+        }
+    }
+
+    fn record_size_metrics(&self, free_slabs: usize) {
+        let used_slabs = self.total_slab_count().saturating_sub(free_slabs) as u64;
+        let logical_bytes = used_slabs * SLAB_SIZE_BYTES;
+        pmem_metrics::backing_file_logical_bytes().set(logical_bytes);
+
+        if let Ok(meta) = self.file.metadata() {
+            let physical_bytes = meta.blocks() * SECTOR_SIZE;
+            pmem_metrics::backing_file_physical_bytes().set(physical_bytes);
         }
     }
 }

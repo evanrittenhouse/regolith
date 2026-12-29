@@ -8,6 +8,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use foundations::telemetry::log;
+use foundations::telemetry::metrics::{HistogramBuilder, TimeHistogram, metrics};
 use futures::Stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -16,7 +18,9 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
-use super::fetcher::{ChainFetcher, CoalescedFetchesMap, UpstreamFetcher, coalesce_fetch};
+use super::fetcher::{
+    ChainFetcher, CoalescedFetchesMap, UpstreamFetcher, coalesce_fetch, fetch_metrics,
+};
 use super::gossip::PeerGossip;
 use crate::error::Error;
 use crate::snapshotter::proto::OciLayerSource;
@@ -34,11 +38,24 @@ const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[metrics]
+pub mod peer_metrics {
+    /// Peer-to-peer layer transfer latency in seconds.
+    #[ctor = HistogramBuilder {
+        buckets: &[
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ],
+    }]
+    pub fn peer_transfer_duration_seconds(transport: &'static str) -> TimeHistogram;
+}
+
 /// Transport abstraction for fetching a pre-built EROFS layer image from a peer daemon.
 ///
 /// Implementations write the complete layer bytes to `dest_path` (e.g., via gRPC streaming or a
 /// future RDMA transport).
 pub trait PeerTransport: Send + Sync + 'static {
+    fn latency_hist(&self) -> TimeHistogram;
+
     fn fetch_layer(
         &self,
         peer_addr: SocketAddr,
@@ -52,12 +69,17 @@ pub trait PeerTransport: Send + Sync + 'static {
 pub struct GrpcPeerTransport;
 
 impl PeerTransport for GrpcPeerTransport {
+    fn latency_hist(&self) -> TimeHistogram {
+        peer_metrics::peer_transfer_duration_seconds("grpc")
+    }
+
     async fn fetch_layer(
         &self,
         peer_addr: SocketAddr,
         source: &OciLayerSource,
         dest_path: &Path,
     ) -> Result<(), Error> {
+        let _timer = self.latency_hist().start_timer();
         let endpoint = format!("http://{peer_addr}");
         let mut client = PeerCacheClient::connect(endpoint).await?;
 
@@ -117,7 +139,12 @@ impl<T: PeerTransport> PeerFetcher<T> {
 }
 
 impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
+    fn latency_hist(&self) -> TimeHistogram {
+        fetch_metrics::layer_fetch_duration_seconds("peer")
+    }
+
     async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+        let _timer = self.latency_hist().start_timer();
         fs::create_dir_all(self.upstream.work_dir())?;
 
         let layer_ref = source.layer_digest.as_str();
@@ -137,6 +164,13 @@ impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
                     break;
                 }
 
+                log::debug!(
+                    "fetching layer from peer";
+                    "layer_digest" => layer_ref,
+                    "peer_node_id" => &peer.node_id,
+                    "peer_addr" => %peer.peer_addr,
+                );
+
                 if self
                     .transport
                     .fetch_layer(peer.peer_addr, source, &erofs_path)
@@ -146,6 +180,8 @@ impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
                     return Ok(Some(erofs_path));
                 }
             }
+
+            log::debug!("fetching layer from upstream"; "layer_digest" => layer_ref);
 
             self.upstream.fetch(source).await
         })

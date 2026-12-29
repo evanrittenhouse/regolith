@@ -10,7 +10,7 @@ chitchat = "0.14"
 clap = { version = "4", features = ["derive"] }
 containerd-snapshots = "0.3"
 flate2 = "1"
-foundations = { version = "5", default-features = false, features = ["settings"] }
+foundations = { version = "5", default-features = false, features = ["settings", "logging", "metrics", "telemetry-server"] }
 oci-client = "0.18"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

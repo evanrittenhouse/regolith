@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr as StdSocketAddr};
 
 use foundations::settings::net::SocketAddr;
 use foundations::settings::settings;
+use foundations::telemetry::settings::TelemetrySettings;
 
 const DEFAULT_GOSSIP_PORT: u16 = 7280;
 const DEFAULT_PEER_PORT: u16 = 7281;
@@ -63,11 +64,12 @@ impl Default for GossipSettings {
 }
 
 #[settings]
-#[derive(PartialEq, Eq)]
 pub struct DaemonSettings {
     /// Method used to invoke `mkfs.erofs` when building layer images.
     #[serde(rename = "mkfserofs-image-method")]
     pub mkfserofs_image_method: MkfsErofsImageMethod,
+    /// Telemetry (logging, metrics, telemetry server) configuration.
+    pub telemetry: TelemetrySettings,
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ pub use settings::{DaemonSettings, GossipSettings, MkfsErofsImageMethod, PeerTra
 
 use std::sync::Arc;
 
+use foundations::telemetry::log;
+use foundations::telemetry::metrics::{Counter, metrics};
 use tonic::Status;
 
 use super::pmem::PmemPool;
@@ -27,6 +29,18 @@ use crate::snapshotter::{
     AcquireChainLeaseRequest, AcquireChainLeaseResponse, ReleaseChainLeaseRequest,
     ReleaseChainLeaseResponse,
 };
+
+#[metrics]
+pub mod cache_metrics {
+    /// Total number of chain lease requests served directly from the host `pmem` cache.
+    pub fn cache_hits_total() -> Counter;
+
+    /// Total number of chain lease requests that missed the host `pmem` cache.
+    pub fn cache_misses_total() -> Counter;
+
+    /// Total number of chains evicted from the host `pmem` cache.
+    pub fn cache_evictions_total() -> Counter;
+}
 
 pub struct HostDaemon<F, C = SecondTouchLru> {
     /// Backing shmem pool which stores the EROFS images.
@@ -69,14 +83,30 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
         let AcquireChainLeaseRequest { chain_id, source } = request;
 
         if let Some(lease) = self.pool.acquire_lease(vm_id, &chain_id) {
+            cache_metrics::cache_hits_total().inc();
             self.cache.record_access(&chain_id);
+            log::debug!(
+                "acquired chain lease from cache";
+                "vm_id" => vm_id,
+                "chain_id" => &chain_id,
+                "lease_id" => &lease.lease_id,
+                "size_bytes" => lease.size_bytes,
+            );
 
             return Ok(AcquireChainLeaseResponse {
                 lease: Some(lease.into()),
             });
         }
 
+        cache_metrics::cache_misses_total().inc();
+
         let Some(source) = source else {
+            log::debug!(
+                "rejected chain lease acquisition: missing source";
+                "vm_id" => vm_id,
+                "chain_id" => &chain_id,
+            );
+
             return Err(Status::invalid_argument(
                 "chain ID is not found and no source provided",
             ));
@@ -87,17 +117,37 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
             self.pool.free_slab_count(),
             self.pool.total_slab_count(),
         ) {
+            log::debug!(
+                "rejected chain lease acquisition: not admitted by cache policy";
+                "vm_id" => vm_id,
+                "chain_id" => &chain_id,
+            );
+
             return Err(Status::not_found(chain_id));
         }
 
         let erofs_path = match self.fetcher.fetch(&source).await {
             Ok(Some(path)) => path,
-            Ok(None) => return Err(Status::not_found(chain_id)),
+            Ok(None) => {
+                log::debug!(
+                    "chain lease acquisition miss: layer not found";
+                    "vm_id" => vm_id,
+                    "chain_id" => &chain_id,
+                );
+
+                return Err(Status::not_found(chain_id));
+            }
             Err(err) => return Err(Status::internal(err.to_string())),
         };
 
         if let Err(err) = self.insert_with_eviction(&chain_id, &erofs_path) {
             if matches!(err, Error::PoolExhausted { .. }) {
+                log::debug!(
+                    "rejected chain lease acquisition: pool exhausted";
+                    "vm_id" => vm_id,
+                    "chain_id" => &chain_id,
+                );
+
                 return Err(Status::not_found(chain_id));
             }
 
@@ -107,9 +157,19 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
         self.cache.record_access(&chain_id);
 
         match self.pool.acquire_lease(vm_id, &chain_id) {
-            Some(lease) => Ok(AcquireChainLeaseResponse {
-                lease: Some(lease.into()),
-            }),
+            Some(lease) => {
+                log::debug!(
+                    "acquired chain lease after fetch";
+                    "vm_id" => vm_id,
+                    "chain_id" => &chain_id,
+                    "lease_id" => &lease.lease_id,
+                    "size_bytes" => lease.size_bytes,
+                );
+
+                Ok(AcquireChainLeaseResponse {
+                    lease: Some(lease.into()),
+                })
+            }
             None => Err(Status::not_found(chain_id)),
         }
     }
@@ -122,6 +182,12 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
         self.pool
             .release_lease(vm_id, &request.lease_id)
             .map_err(|err| Status::internal(err.to_string()))?;
+
+        log::debug!(
+            "released chain lease";
+            "vm_id" => vm_id,
+            "lease_id" => &request.lease_id,
+        );
 
         Ok(ReleaseChainLeaseResponse {})
     }
@@ -149,6 +215,7 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
                 for victim in &victims {
                     if self.pool.remove_chain(victim).unwrap_or(false) {
                         self.cache.record_evict(victim);
+                        cache_metrics::cache_evictions_total().inc();
                     }
                 }
 
@@ -206,6 +273,10 @@ mod tests {
     }
 
     impl ChainFetcher for MapFetcher {
+        fn latency_hist(&self) -> foundations::telemetry::metrics::TimeHistogram {
+            foundations::telemetry::metrics::TimeHistogram::new(std::iter::empty())
+        }
+
         async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
             self.fetch_count.fetch_add(1, Ordering::SeqCst);
 

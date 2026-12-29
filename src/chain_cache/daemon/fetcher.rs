@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use flate2::read::GzDecoder;
+use foundations::telemetry::metrics::{Counter, HistogramBuilder, TimeHistogram, metrics};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 use tokio::sync::broadcast;
@@ -18,7 +19,31 @@ use crate::snapshotter::proto::OciLayerSource;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+#[metrics]
+pub mod fetch_metrics {
+    /// Layer fetch latency in seconds.
+    #[ctor = HistogramBuilder {
+        buckets: &[
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ],
+    }]
+    pub fn layer_fetch_duration_seconds(fetcher: &'static str) -> TimeHistogram;
+
+    /// `mkfs.erofs` image conversion latency in seconds.
+    #[ctor = HistogramBuilder {
+        buckets: &[
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ],
+    }]
+    pub fn mkfs_erofs_duration_seconds() -> TimeHistogram;
+
+    /// Total bytes pulled from upstream OCI registries.
+    pub fn upstream_pull_bytes_total() -> Counter;
+}
+
 pub trait ChainFetcher: Send + Sync + 'static {
+    fn latency_hist(&self) -> TimeHistogram;
+
     fn fetch(
         &self,
         source: &OciLayerSource,
@@ -26,6 +51,10 @@ pub trait ChainFetcher: Send + Sync + 'static {
 }
 
 impl<F: ChainFetcher> ChainFetcher for Arc<F> {
+    fn latency_hist(&self) -> TimeHistogram {
+        (**self).latency_hist()
+    }
+
     fn fetch(
         &self,
         source: &OciLayerSource,
@@ -104,6 +133,8 @@ impl UpstreamFetcher {
         layer_digest: &str,
         erofs_path: &Path,
     ) -> Result<(), Error> {
+        let _timer = fetch_metrics::mkfs_erofs_duration_seconds().start_timer();
+
         let output = Command::new(&self.mkfs_erofs_bin)
             // Uncompressed + noinline_data keeps blocks 4 KiB-aligned for guest FS-DAX.
             .arg(format!("--oci=f,blob={layer_digest}"))
@@ -129,6 +160,8 @@ impl UpstreamFetcher {
     }
 
     fn tar_blob_to_erofs(&self, blob_path: &Path, erofs_path: &Path) -> Result<(), Error> {
+        let _timer = fetch_metrics::mkfs_erofs_duration_seconds().start_timer();
+
         let mut blob = File::open(blob_path)?;
         let mut magic = [0u8; 2];
         let is_gzip = blob.read_exact(&mut magic).is_ok() && magic == GZIP_MAGIC;
@@ -215,6 +248,10 @@ impl UpstreamFetcher {
                 })?;
         }
 
+        if let Ok(meta) = fs::metadata(blob_path) {
+            fetch_metrics::upstream_pull_bytes_total().inc_by(meta.len());
+        }
+
         let convert_result = self.tar_blob_to_erofs(blob_path, erofs_path);
         let _ = fs::remove_file(blob_path);
         convert_result
@@ -222,7 +259,12 @@ impl UpstreamFetcher {
 }
 
 impl ChainFetcher for UpstreamFetcher {
+    fn latency_hist(&self) -> TimeHistogram {
+        fetch_metrics::layer_fetch_duration_seconds("upstream")
+    }
+
     async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+        let _timer = self.latency_hist().start_timer();
         let reference: Reference = source.image_ref.parse().map_err(|err| {
             Error::InvalidChain(format!("invalid image ref {:?}: {err}", source.image_ref))
         })?;

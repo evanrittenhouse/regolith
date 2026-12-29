@@ -10,6 +10,8 @@ use erofs_layer_share::{
     GrpcPeerServer, GrpcPeerTransport, HostDaemon, LruCache, MkfsErofsImageMethod, PeerFetcher,
     PeerGossip, PeerTransportMethod, PmemPool, SecondTouchLru, SharedPmem, UpstreamFetcher, VmType,
 };
+use foundations::service_info;
+use foundations::telemetry::{self, TelemetryConfig};
 use tokio::net::{TcpListener, UnixListener};
 use tonic::Request;
 
@@ -135,6 +137,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(path) => foundations::settings::from_file(path)?,
         None => DaemonSettings::default(),
     };
+
+    let telemetry_driver = telemetry::init(TelemetryConfig {
+        service_info: &service_info!(),
+        settings: &settings.telemetry,
+        custom_server_routes: vec![],
+    })?;
+    tokio::spawn(telemetry_driver);
 
     let pool_size_bytes = args
         .pool_size_mib

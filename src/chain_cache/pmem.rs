@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use foundations::telemetry::metrics::{Gauge, metrics};
 use serde::ser::SerializeStruct;
@@ -243,6 +243,49 @@ impl PmemPool {
         SharedPmem::try_new(id, &self.path)
     }
 
+    /// Reserves slabs for streaming `size_bytes` of `layer_digest` directly into the pool.
+    pub fn reserve_slabs(
+        self: &Arc<Self>,
+        layer_digest: impl Into<String>,
+        size_bytes: u64,
+    ) -> Result<InsertReservation, Error> {
+        let layer_digest = layer_digest.into();
+        if size_bytes == 0 {
+            return Err(Error::InvalidChain("size_bytes must be > 0".into()));
+        }
+
+        let needed_slabs = size_bytes.div_ceil(SLAB_SIZE_BYTES) as usize;
+        let mut state = self.state.lock().unwrap();
+
+        if let Some(existing) = state.chains.get(&layer_digest) {
+            return Ok(InsertReservation::AlreadyPresent(existing.segments.clone()));
+        }
+
+        if state.free_slabs.len() < needed_slabs {
+            return Err(Error::PoolExhausted {
+                needed_slabs,
+                available_slabs: state.free_slabs.len(),
+            });
+        }
+
+        let mut slabs = Vec::with_capacity(needed_slabs);
+        for _ in 0..needed_slabs {
+            let slab = state.free_slabs.pop_first().unwrap();
+            slabs.push(slab);
+        }
+
+        Ok(InsertReservation::Writer(SlabWriter {
+            pool: Arc::clone(self),
+            layer_digest,
+            size_bytes,
+            slabs,
+            slab_pos: 0,
+            in_slab_offset: 0,
+            bytes_written: 0,
+            committed: false,
+        }))
+    }
+
     /// Inserts an EROFS image file into the pool under `chain_id`.
     pub fn insert_chain_file(
         &self,
@@ -441,9 +484,9 @@ impl PmemPool {
         }
 
         let max_read = (buf.len() as u64).min(lease.size_bytes - offset) as usize;
-        let idx = lease
-            .segments
-            .partition_point(|seg| (seg.logical_start_sector + seg.sector_count) * SECTOR_SIZE <= offset);
+        let idx = lease.segments.partition_point(|seg| {
+            (seg.logical_start_sector + seg.sector_count) * SECTOR_SIZE <= offset
+        });
         let Some(seg) = lease.segments.get(idx) else {
             return Ok(0);
         };
@@ -535,6 +578,114 @@ impl PmemPool {
         if let Ok(meta) = self.file.metadata() {
             let physical_bytes = meta.blocks() * SECTOR_SIZE;
             pmem_metrics::backing_file_physical_bytes().set(physical_bytes);
+        }
+    }
+}
+
+/// Result of [`PmemPool::begin_insert`].
+pub enum InsertReservation {
+    AlreadyPresent(Vec<LinearSegment>),
+    Writer(SlabWriter),
+}
+
+/// Streaming writer for reserved slabs in [`PmemPool`]; rolls back and punches holes on drop
+/// unless [`SlabWriter::finish`] commits the layer.
+pub struct SlabWriter {
+    pool: Arc<PmemPool>,
+    layer_digest: String,
+    size_bytes: u64,
+    slabs: Vec<u64>,
+    slab_pos: usize,
+    in_slab_offset: u64,
+    bytes_written: u64,
+    committed: bool,
+}
+
+impl SlabWriter {
+    pub fn write_chunk(&mut self, mut data: &[u8]) -> Result<(), Error> {
+        let new_total = self
+            .bytes_written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| {
+                Error::Io(io::Error::new(io::ErrorKind::InvalidData, "size overflow"))
+            })?;
+        if new_total > self.size_bytes {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "stream exceeded declared size_bytes ({} > {})",
+                    new_total, self.size_bytes
+                ),
+            )));
+        }
+
+        while !data.is_empty() {
+            let slab_idx = self.slabs[self.slab_pos];
+            let avail = (SLAB_SIZE_BYTES - self.in_slab_offset) as usize;
+            let to_write = data.len().min(avail);
+            let file_offset = slab_idx * SLAB_SIZE_BYTES + self.in_slab_offset;
+
+            self.pool
+                .file
+                .write_all_at(&data[..to_write], file_offset)?;
+
+            data = &data[to_write..];
+            self.in_slab_offset += to_write as u64;
+            self.bytes_written += to_write as u64;
+            if self.in_slab_offset == SLAB_SIZE_BYTES {
+                self.slab_pos += 1;
+                self.in_slab_offset = 0;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Vec<LinearSegment>, Error> {
+        if self.bytes_written != self.size_bytes {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "stream ended early: wrote {} of {} bytes",
+                    self.bytes_written, self.size_bytes
+                ),
+            )));
+        }
+
+        self.pool.file.sync_data()?;
+
+        let segments = coalesce_segments(&self.slabs, self.size_bytes);
+        let mut state = self.pool.state.lock().unwrap();
+        if let Some(existing) = state.chains.get(&self.layer_digest) {
+            return Ok(existing.segments.clone());
+        }
+
+        let slabs = std::mem::take(&mut self.slabs);
+        let layer_digest = std::mem::take(&mut self.layer_digest);
+        state.chains.insert(
+            layer_digest,
+            ChainEntry {
+                size_bytes: self.size_bytes,
+                slabs,
+                segments: segments.clone(),
+                active_leases: HashSet::new(),
+                evict_on_release: false,
+            },
+        );
+        self.committed = true;
+        let free_slabs = state.free_slabs.len();
+        drop(state);
+        self.pool.record_size_metrics(free_slabs);
+
+        Ok(segments)
+    }
+}
+
+impl Drop for SlabWriter {
+    fn drop(&mut self) {
+        if !self.committed && !self.slabs.is_empty() {
+            let slabs = std::mem::take(&mut self.slabs);
+            self.pool.reclaim_and_release_slabs(slabs);
         }
     }
 }

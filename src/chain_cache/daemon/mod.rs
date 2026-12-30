@@ -11,7 +11,7 @@ pub use admin::{
     ReleaseVmResponse, VmType,
 };
 pub use cache::{CachePolicy, LruCache, SecondTouchLru};
-pub use fetcher::{ChainFetcher, UpstreamFetcher};
+pub use fetcher::{ChainFetcher, FetchedLayer, UpstreamFetcher};
 pub use gossip::{PeerGossip, PeerNode};
 pub use peer::{GrpcPeerServer, GrpcPeerTransport, PeerFetcher, PeerTransport};
 pub use server::VmControlServer;
@@ -133,8 +133,8 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
             return Err(Status::not_found(layer_digest));
         }
 
-        let erofs_path = match self.fetcher.fetch(&source).await {
-            Ok(Some(path)) => path,
+        let fetched = match self.fetcher.fetch(&source).await {
+            Ok(Some(fetched)) => fetched,
             Ok(None) => {
                 log::debug!(
                     "layer lease acquisition miss: layer not found";
@@ -144,14 +144,7 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
 
                 return Err(Status::not_found(layer_digest));
             }
-            Err(err) => return Err(Status::internal(err.to_string())),
-        };
-
-        let insert_result = self.insert_with_eviction(&layer_digest, &erofs_path);
-        let _ = std::fs::remove_file(&erofs_path);
-
-        if let Err(err) = insert_result {
-            if matches!(err, Error::PoolExhausted { .. }) {
+            Err(Error::PoolExhausted { .. }) => {
                 log::debug!(
                     "rejected layer lease acquisition: pool exhausted";
                     "vm_id" => vm_id,
@@ -160,8 +153,26 @@ impl<F: ChainFetcher, C: CachePolicy> HostDaemon<F, C> {
 
                 return Err(Status::not_found(layer_digest));
             }
+            Err(err) => return Err(Status::internal(err.to_string())),
+        };
 
-            return Err(Status::internal(err.to_string()));
+        if let FetchedLayer::File(erofs_path) = fetched {
+            let insert_result = self.insert_with_eviction(&layer_digest, &erofs_path);
+            let _ = std::fs::remove_file(&erofs_path);
+
+            if let Err(err) = insert_result {
+                if matches!(err, Error::PoolExhausted { .. }) {
+                    log::debug!(
+                        "rejected layer lease acquisition: pool exhausted";
+                        "vm_id" => vm_id,
+                        "layer_digest" => &layer_digest,
+                    );
+
+                    return Err(Status::not_found(layer_digest));
+                }
+
+                return Err(Status::internal(err.to_string()));
+            }
         }
 
         self.cache.record_access(&layer_digest);
@@ -287,10 +298,14 @@ mod tests {
             foundations::telemetry::metrics::TimeHistogram::new(std::iter::empty())
         }
 
-        async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(&self, source: &OciLayerSource) -> Result<Option<FetchedLayer>, Error> {
             self.fetch_count.fetch_add(1, Ordering::SeqCst);
 
-            Ok(self.files.get(&source.layer_digest).cloned())
+            Ok(self
+                .files
+                .get(&source.layer_digest)
+                .cloned()
+                .map(FetchedLayer::File))
         }
     }
 

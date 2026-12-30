@@ -3,7 +3,7 @@
 // TODO: consider chain length and total bytes as caching dimensions.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub trait CachePolicy: Send + Sync + 'static {
     fn should_admit(&self, chain_id: &str, free_slabs: usize, total_slabs: usize) -> bool;
@@ -13,6 +13,24 @@ pub trait CachePolicy: Send + Sync + 'static {
     fn record_evict(&self, chain_id: &str);
 
     fn select_evictions(&self, needed_slabs: usize, unleased: &[(String, usize)]) -> Vec<String>;
+}
+
+impl<C: CachePolicy> CachePolicy for Arc<C> {
+    fn should_admit(&self, chain_id: &str, free_slabs: usize, total_slabs: usize) -> bool {
+        (**self).should_admit(chain_id, free_slabs, total_slabs)
+    }
+
+    fn record_access(&self, chain_id: &str) {
+        (**self).record_access(chain_id);
+    }
+
+    fn record_evict(&self, chain_id: &str) {
+        (**self).record_evict(chain_id);
+    }
+
+    fn select_evictions(&self, needed_slabs: usize, unleased: &[(String, usize)]) -> Vec<String> {
+        (**self).select_evictions(needed_slabs, unleased)
+    }
 }
 
 struct LruState {

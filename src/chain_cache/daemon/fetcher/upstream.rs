@@ -11,7 +11,7 @@ use foundations::telemetry::metrics::TimeHistogram;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference, RegistryOperation};
 
-use super::{ChainFetcher, CoalescedFetchesMap, coalesce_fetch, fetch_metrics};
+use super::{ChainFetcher, CoalescedFetchesMap, FetchedLayer, coalesce_fetch, fetch_metrics};
 use crate::chain_cache::daemon::settings::MkfsErofsImageMethod;
 use crate::error::Error;
 use crate::snapshotter::proto::OciLayerSource;
@@ -55,15 +55,6 @@ impl UpstreamFetcher {
         self.image_method = method;
 
         self
-    }
-
-    pub(crate) fn work_dir(&self) -> &Path {
-        &self.work_dir
-    }
-
-    pub(crate) fn erofs_path(&self, layer_digest: &str) -> PathBuf {
-        let stem = Self::sanitize_filename(layer_digest);
-        self.work_dir.join(format!("{stem}.erofs"))
     }
 
     /// Returns true if the configured `mkfs.erofs` binary advertises `--oci` support (`erofs-utils >= 1.9`).
@@ -169,10 +160,14 @@ impl UpstreamFetcher {
             .collect()
     }
 
-    async fn coalesce<F, Fut>(&self, layer_ref: &str, fetch_fn: F) -> Result<Option<PathBuf>, Error>
+    async fn coalesce<F, Fut>(
+        &self,
+        layer_ref: &str,
+        fetch_fn: F,
+    ) -> Result<Option<FetchedLayer>, Error>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Option<PathBuf>, Error>>,
+        Fut: Future<Output = Result<Option<FetchedLayer>, Error>>,
     {
         coalesce_fetch(&self.coalesced_fetches, layer_ref, fetch_fn).await
     }
@@ -216,7 +211,7 @@ impl ChainFetcher for UpstreamFetcher {
         fetch_metrics::layer_fetch_duration_seconds("upstream")
     }
 
-    async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+    async fn fetch(&self, source: &OciLayerSource) -> Result<Option<FetchedLayer>, Error> {
         let _timer = self.latency_hist().start_timer();
         let reference: Reference = source.image_ref.parse().map_err(|err| {
             Error::InvalidChain(format!("invalid image ref {:?}: {err}", source.image_ref))
@@ -234,14 +229,14 @@ impl ChainFetcher for UpstreamFetcher {
                 MkfsErofsImageMethod::OciStream => {
                     self.oci_blob_to_erofs(&source.image_ref, layer_ref, &erofs_path)?;
 
-                    Ok(Some(erofs_path))
+                    Ok(Some(FetchedLayer::File(erofs_path)))
                 }
 
                 MkfsErofsImageMethod::TarStream | MkfsErofsImageMethod::Lazy(_) => {
                     self.pull_tar_to_erofs(&reference, layer_ref, &blob_path, &erofs_path)
                         .await?;
 
-                    Ok(Some(erofs_path))
+                    Ok(Some(FetchedLayer::File(erofs_path)))
                 }
             }
         })
@@ -360,14 +355,17 @@ printf 'erofs-oci-bytes' > "$4"
 
         assert!(fetcher.supports_oci_stream());
 
-        let erofs = fetcher
+        let FetchedLayer::File(erofs) = fetcher
             .fetch(&OciLayerSource {
                 image_ref: "docker.io/library/alpine:latest".into(),
                 layer_digest: "sha256:deadbeef".into(),
             })
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected file");
+        };
         assert_eq!(fs::read(&erofs).unwrap(), b"erofs-oci-bytes");
     }
 

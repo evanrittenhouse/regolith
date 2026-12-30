@@ -14,7 +14,17 @@ use tokio::sync::broadcast;
 use crate::error::Error;
 use crate::snapshotter::proto::OciLayerSource;
 
-pub(crate) type CoalescedFetchesMap = Mutex<HashMap<String, broadcast::Sender<Option<PathBuf>>>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchedLayer {
+    /// Layer was written to a scratch `.erofs` file that the caller should insert into `PmemPool`
+    /// and then delete.
+    File(PathBuf),
+    /// Layer was streamed directly into `PmemPool` by the fetcher.
+    InPool,
+}
+
+pub(crate) type CoalescedFetchesMap =
+    Mutex<HashMap<String, broadcast::Sender<Option<FetchedLayer>>>>;
 
 #[metrics]
 pub mod fetch_metrics {
@@ -44,7 +54,7 @@ pub trait ChainFetcher: Send + Sync + 'static {
     fn fetch(
         &self,
         source: &OciLayerSource,
-    ) -> impl Future<Output = Result<Option<PathBuf>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<FetchedLayer>, Error>> + Send;
 }
 
 impl<F: ChainFetcher> ChainFetcher for Arc<F> {
@@ -55,7 +65,7 @@ impl<F: ChainFetcher> ChainFetcher for Arc<F> {
     fn fetch(
         &self,
         source: &OciLayerSource,
-    ) -> impl Future<Output = Result<Option<PathBuf>, Error>> + Send {
+    ) -> impl Future<Output = Result<Option<FetchedLayer>, Error>> + Send {
         (**self).fetch(source)
     }
 }
@@ -64,10 +74,10 @@ pub(crate) async fn coalesce_fetch<F, Fut>(
     fetches: &CoalescedFetchesMap,
     layer_ref: &str,
     fetch_fn: F,
-) -> Result<Option<PathBuf>, Error>
+) -> Result<Option<FetchedLayer>, Error>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Option<PathBuf>, Error>>,
+    Fut: Future<Output = Result<Option<FetchedLayer>, Error>>,
 {
     let role = match fetches.lock().unwrap().entry(layer_ref.to_owned()) {
         Entry::Occupied(entry) => FetchRole::Waiter(entry.get().subscribe()),
@@ -108,8 +118,8 @@ where
 }
 
 enum FetchRole<'a> {
-    Waiter(broadcast::Receiver<Option<PathBuf>>),
-    Leader(broadcast::Sender<Option<PathBuf>>, InflightGuard<'a>),
+    Waiter(broadcast::Receiver<Option<FetchedLayer>>),
+    Leader(broadcast::Sender<Option<FetchedLayer>>, InflightGuard<'a>),
 }
 
 struct InflightGuard<'a> {
@@ -137,7 +147,7 @@ mod tests {
         let fetch_count = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let expected = PathBuf::from("/tmp/layer.erofs");
+        let expected = FetchedLayer::File(PathBuf::from("/tmp/layer.erofs"));
 
         let f1 = Arc::clone(&fetches);
         let c1 = Arc::clone(&fetch_count);
@@ -221,7 +231,7 @@ mod tests {
         assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
         assert!(fetches.lock().unwrap().is_empty());
 
-        let expected = PathBuf::from("/tmp/retry.erofs");
+        let expected = FetchedLayer::File(PathBuf::from("/tmp/retry.erofs"));
         let retry = coalesce_fetch(&fetches, "sha256:flaky", || async {
             fetch_count.fetch_add(1, Ordering::SeqCst);
             Ok(Some(expected.clone()))
@@ -264,7 +274,7 @@ mod tests {
         assert!(waiter.await.unwrap().is_err());
         assert!(fetches.lock().unwrap().is_empty());
 
-        let expected = PathBuf::from("/tmp/after-cancel.erofs");
+        let expected = FetchedLayer::File(PathBuf::from("/tmp/after-cancel.erofs"));
         let res = coalesce_fetch(&fetches, "sha256:cancel", || async {
             Ok(Some(expected.clone()))
         })

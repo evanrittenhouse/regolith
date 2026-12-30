@@ -3,26 +3,28 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use foundations::telemetry::log;
 use foundations::telemetry::metrics::{HistogramBuilder, TimeHistogram, metrics};
 use futures::Stream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+use super::cache::{CachePolicy, SecondTouchLru};
+use super::cache_metrics;
 use super::fetcher::{
-    ChainFetcher, CoalescedFetchesMap, UpstreamFetcher, coalesce_fetch, fetch_metrics,
+    ChainFetcher, CoalescedFetchesMap, FetchedLayer, UpstreamFetcher, coalesce_fetch, fetch_metrics,
 };
 use super::gossip::PeerGossip;
-use crate::chain_cache::pmem::PmemPool;
+use crate::chain_cache::pmem::{InsertReservation, PmemPool};
 use crate::error::Error;
 use crate::snapshotter::proto::{ChainLease, OciLayerSource};
 
@@ -37,8 +39,7 @@ pub use pb::{FetchLayerRequest, LayerChunk};
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 8;
 const PEER_LEASE_VM_ID: &str = "__peer__";
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const LAYER_SIZE_HEADER: &str = "x-layer-size-bytes";
 
 #[metrics]
 pub mod peer_metrics {
@@ -51,19 +52,22 @@ pub mod peer_metrics {
     pub fn peer_transfer_duration_seconds(transport: &'static str) -> TimeHistogram;
 }
 
-/// Transport abstraction for fetching a pre-built EROFS layer image from a peer daemon.
+/// Transport abstraction for fetching a pre-built EROFS layer image from a peer daemon. Currently,
+/// only gRPC is supported, but there are plans for RDMA as well.
 ///
-/// Implementations write the complete layer bytes to `dest_path` (e.g., via gRPC streaming or a
-/// future RDMA transport).
+/// Implementations learn the total EROFS size from the peer, call `allocate(size_bytes)` to
+/// reserve slabs in [`PmemPool`], and stream bytes directly into the pool without a scratch file.
 pub trait PeerTransport: Send + Sync + 'static {
     fn latency_hist(&self) -> TimeHistogram;
 
-    fn fetch_layer(
+    fn fetch_layer<A>(
         &self,
         peer_addr: SocketAddr,
         source: &OciLayerSource,
-        dest_path: &Path,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
+        allocate: A,
+    ) -> impl Future<Output = Result<(), Error>> + Send
+    where
+        A: FnOnce(u64) -> Result<InsertReservation, Error> + Send;
 }
 
 /// Client-side gRPC server-streaming implementation of [`PeerTransport`].
@@ -75,59 +79,79 @@ impl PeerTransport for GrpcPeerTransport {
         peer_metrics::peer_transfer_duration_seconds("grpc")
     }
 
-    async fn fetch_layer(
+    /// Fetch a layer from a peer node.
+    async fn fetch_layer<A>(
         &self,
         peer_addr: SocketAddr,
         source: &OciLayerSource,
-        dest_path: &Path,
-    ) -> Result<(), Error> {
+        allocate: A,
+    ) -> Result<(), Error>
+    where
+        A: FnOnce(u64) -> Result<InsertReservation, Error> + Send,
+    {
         let _timer = self.latency_hist().start_timer();
         let endpoint = format!("http://{peer_addr}");
         let mut client = PeerCacheClient::connect(endpoint).await?;
 
-        let mut stream = client
+        // Request the layer from the peer node
+        let response = client
             .fetch_layer(FetchLayerRequest {
                 image_ref: source.image_ref.clone(),
                 layer_digest: source.layer_digest.clone(),
             })
-            .await?
-            .into_inner();
+            .await?;
 
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dest_path.with_extension(format!("peer.{seq}.tmp"));
+        let size_bytes: u64 = response
+            .metadata()
+            .get(LAYER_SIZE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("peer response missing valid {LAYER_SIZE_HEADER} header"),
+                ))
+            })?;
 
-        let write_result: Result<(), Error> = async {
-            let mut file = tokio::fs::File::create(&tmp_path).await?;
-            while let Some(chunk) = stream.message().await? {
-                file.write_all(&chunk.data).await?;
-            }
-            file.flush().await?;
-            tokio::fs::rename(&tmp_path, dest_path).await?;
+        // Write the layer into our pool
+        let mut writer = match allocate(size_bytes)? {
+            InsertReservation::AlreadyPresent(_) => return Ok(()),
+            InsertReservation::Writer(writer) => writer,
+        };
 
-            Ok(())
+        let mut stream = response.into_inner();
+        while let Some(chunk) = stream.message().await? {
+            writer.write_chunk(&chunk.data)?;
         }
-        .await;
+        writer.finish()?;
 
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-
-        write_result
+        Ok(())
     }
 }
 
 /// Peer-to-peer [`ChainFetcher`] that routes layer fetches via HRW hashing over [`PeerGossip`],
-/// fetches from peers over `T: PeerTransport`, and falls back to [`UpstreamFetcher`].
-pub struct PeerFetcher<T: PeerTransport = GrpcPeerTransport> {
+/// streams layers from peers over `T: PeerTransport` directly into [`PmemPool`], and falls back to
+/// [`UpstreamFetcher`].
+pub struct PeerFetcher<T: PeerTransport = GrpcPeerTransport, C: CachePolicy = SecondTouchLru> {
+    pool: Arc<PmemPool>,
+    cache: C,
     upstream: Arc<UpstreamFetcher>,
     gossip: PeerGossip,
     transport: T,
     coalesced_fetches: CoalescedFetchesMap,
 }
 
-impl<T: PeerTransport> PeerFetcher<T> {
-    pub fn new(upstream: Arc<UpstreamFetcher>, gossip: PeerGossip, transport: T) -> Self {
+impl<T: PeerTransport, C: CachePolicy> PeerFetcher<T, C> {
+    pub fn new(
+        pool: Arc<PmemPool>,
+        cache: C,
+        upstream: Arc<UpstreamFetcher>,
+        gossip: PeerGossip,
+        transport: T,
+    ) -> Self {
         Self {
+            pool,
+            cache,
             upstream,
             gossip,
             transport,
@@ -140,17 +164,14 @@ impl<T: PeerTransport> PeerFetcher<T> {
     }
 }
 
-impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
+impl<T: PeerTransport, C: CachePolicy> ChainFetcher for PeerFetcher<T, C> {
     fn latency_hist(&self) -> TimeHistogram {
         fetch_metrics::layer_fetch_duration_seconds("peer")
     }
 
-    async fn fetch(&self, source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+    async fn fetch(&self, source: &OciLayerSource) -> Result<Option<FetchedLayer>, Error> {
         let _timer = self.latency_hist().start_timer();
-        fs::create_dir_all(self.upstream.work_dir())?;
-
         let layer_ref = source.layer_digest.as_str();
-        let erofs_path = self.upstream.erofs_path(layer_ref);
 
         coalesce_fetch(&self.coalesced_fetches, layer_ref, || async {
             for peer in self.gossip.rank_peers(layer_ref) {
@@ -165,13 +186,16 @@ impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
                     "peer_addr" => %peer.peer_addr,
                 );
 
-                if self
+                match self
                     .transport
-                    .fetch_layer(peer.peer_addr, source, &erofs_path)
+                    .fetch_layer(peer.peer_addr, source, |size_bytes| {
+                        begin_insert_with_eviction(&self.pool, &self.cache, layer_ref, size_bytes)
+                    })
                     .await
-                    .is_ok()
                 {
-                    return Ok(Some(erofs_path));
+                    Ok(()) => return Ok(Some(FetchedLayer::InPool)),
+                    Err(err @ Error::PoolExhausted { .. }) => return Err(err),
+                    Err(_) => continue,
                 }
             }
 
@@ -180,6 +204,42 @@ impl<T: PeerTransport> ChainFetcher for PeerFetcher<T> {
             self.upstream.fetch(source).await
         })
         .await
+    }
+}
+
+fn begin_insert_with_eviction<C: CachePolicy>(
+    pool: &Arc<PmemPool>,
+    cache: &C,
+    layer_digest: &str,
+    size_bytes: u64,
+) -> Result<InsertReservation, Error> {
+    match pool.reserve_slabs(layer_digest, size_bytes) {
+        Ok(reservation) => Ok(reservation),
+
+        Err(Error::PoolExhausted { needed_slabs, .. }) => {
+            let deficit = needed_slabs.saturating_sub(pool.free_slab_count());
+            let unleased = pool.unleased_chains();
+            let victims = cache.select_evictions(deficit, &unleased);
+
+            if victims.is_empty() {
+                return Err(Error::PoolExhausted {
+                    needed_slabs,
+                    available_slabs: pool.free_slab_count(),
+                });
+            }
+
+            // Force eviction(s) and re-attempt the insertion.
+            for victim in &victims {
+                if pool.remove_chain(victim).unwrap_or(false) {
+                    cache.record_evict(victim);
+                    cache_metrics::cache_evictions_total().inc();
+                }
+            }
+
+            pool.reserve_slabs(layer_digest, size_bytes)
+        }
+
+        Err(err) => Err(err),
     }
 }
 
@@ -249,6 +309,7 @@ impl PeerCache for GrpcPeerServer {
             .pool
             .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
         {
+            let size_bytes = lease.size_bytes;
             let pool = Arc::clone(&self.pool);
             tokio::spawn(async move {
                 if let Err(err) = stream_lease(pool, lease, &tx).await {
@@ -256,16 +317,24 @@ impl PeerCache for GrpcPeerServer {
                 }
             });
 
-            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+            return Ok(response_with_size(rx, size_bytes));
         }
 
-        let erofs_path = self
+        // Since the layer isn't already in the cache, fetch from upstream.
+        let fetched = self
             .upstream
             .fetch(&source)
             .await
             .map_err(|err| Status::internal(err.to_string()))?
             .ok_or_else(|| Status::not_found(format!("layer {} not found", source.layer_digest)))?;
 
+        let FetchedLayer::File(erofs_path) = fetched else {
+            return Err(Status::internal(
+                "upstream fetcher returned InPool without pool entry",
+            ));
+        };
+
+        // Try to insert the newly-fetched layer into the cache.
         if self
             .pool
             .insert_chain_file(&source.layer_digest, &erofs_path)
@@ -275,6 +344,7 @@ impl PeerCache for GrpcPeerServer {
                 .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
         {
             let _ = fs::remove_file(&erofs_path);
+            let size_bytes = lease.size_bytes;
             let pool = Arc::clone(&self.pool);
             tokio::spawn(async move {
                 if let Err(err) = stream_lease(pool, lease, &tx).await {
@@ -282,18 +352,35 @@ impl PeerCache for GrpcPeerServer {
                 }
             });
 
-            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+            return Ok(response_with_size(rx, size_bytes));
         }
 
+        let size_bytes = fs::metadata(&erofs_path)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .len();
+
         tokio::spawn(async move {
+            // Stream the file to the requester, even if we can't cache it.
             if let Err(err) = stream_file(&erofs_path, &tx).await {
                 let _ = tx.send(Err(Status::internal(err.to_string()))).await;
             }
             let _ = fs::remove_file(&erofs_path);
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(response_with_size(rx, size_bytes))
     }
+}
+
+fn response_with_size(
+    rx: mpsc::Receiver<Result<LayerChunk, Status>>,
+    size_bytes: u64,
+) -> Response<LayerChunkStream> {
+    let mut response = Response::new(Box::pin(ReceiverStream::new(rx)) as LayerChunkStream);
+    response
+        .metadata_mut()
+        .insert(LAYER_SIZE_HEADER, MetadataValue::from(size_bytes));
+
+    response
 }
 
 struct PeerLeaseGuard {
@@ -496,6 +583,8 @@ mod tests {
         let upstream_a = Arc::new(UpstreamFetcher::new(&dir_a.path));
         let upstream_b = Arc::new(UpstreamFetcher::new(&dir_b.path));
         let fetcher_b = Arc::new(PeerFetcher::new(
+            Arc::clone(&pool_b),
+            crate::chain_cache::daemon::cache::LruCache::default(),
             Arc::clone(&upstream_b),
             gossip_b,
             GrpcPeerTransport,
@@ -507,8 +596,9 @@ mod tests {
                 .await
                 .unwrap();
         });
+        let pool_b_server = Arc::clone(&pool_b);
         let server_b = tokio::spawn(async move {
-            GrpcPeerServer::new(pool_b, upstream_b)
+            GrpcPeerServer::new(pool_b_server, upstream_b)
                 .serve(listener_b)
                 .await
                 .unwrap();
@@ -516,10 +606,10 @@ mod tests {
 
         let source = OciLayerSource {
             image_ref: "docker.io/library/ubuntu:24.04".into(),
-            layer_digest: digest,
+            layer_digest: digest.clone(),
         };
 
-        // Issue 3 concurrent requests on node-b; all should coalesce and receive node-a's bytes.
+        // Issue 3 concurrent requests on node-b; all should coalesce and stream straight into pool_b.
         let mut tasks = Vec::new();
         for _ in 0..3 {
             let fb = Arc::clone(&fetcher_b);
@@ -528,12 +618,136 @@ mod tests {
         }
 
         for task in tasks {
-            let path = task.await.unwrap().expect("expected erofs path");
-            assert_eq!(fs::read(&path).unwrap(), payload);
+            assert_eq!(task.await.unwrap(), Some(FetchedLayer::InPool));
         }
+
+        // Verify bytes were written directly into pool_b with no scratch .erofs files left behind.
+        let lease = pool_b
+            .acquire_lease("verify-vm", &digest)
+            .expect("layer should be in pool_b");
+        assert_eq!(lease.size_bytes as usize, payload.len());
+        let mut got = vec![0u8; payload.len()];
+        let mut offset = 0usize;
+        while offset < got.len() {
+            let n = pool_b
+                .read_lease_at(&lease, offset as u64, &mut got[offset..])
+                .unwrap();
+            assert!(n > 0);
+            offset += n;
+        }
+        assert_eq!(got, payload);
+        assert!(
+            fs::read_dir(&dir_b.path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| e.path().extension().and_then(|s| s.to_str()) != Some("erofs"))
+        );
 
         server_a.abort();
         server_b.abort();
+        let _ = gossip_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn aborts_peer_stream_with_pool_exhausted_when_pool_is_full_of_leased_layers() {
+        let dir_a = TempDir::new("full-node-a");
+        let dir_b = TempDir::new("full-node-b");
+
+        let gossip_addr_a = free_udp_addr();
+        let gossip_addr_b = free_udp_addr();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr_a = listener_a.local_addr().unwrap();
+
+        let settings_a = GossipSettings {
+            node_id: "node-a".into(),
+            cluster_id: "regolith-p2p-full-test".into(),
+            listen_addr: gossip_addr_a.into(),
+            peer_addr: peer_addr_a.into(),
+            seed_nodes: vec![gossip_addr_b.to_string()],
+            transport: PeerTransportMethod::Grpc,
+        };
+        let settings_b = GossipSettings {
+            node_id: "node-b".into(),
+            cluster_id: "regolith-p2p-full-test".into(),
+            listen_addr: gossip_addr_b.into(),
+            peer_addr: "127.0.0.1:1".parse::<SocketAddr>().unwrap().into(),
+            seed_nodes: vec![gossip_addr_a.to_string()],
+            transport: PeerTransportMethod::Grpc,
+        };
+
+        let gossip_a = PeerGossip::start(&settings_a).await.unwrap();
+        let gossip_b = PeerGossip::start(&settings_b).await.unwrap();
+
+        let mut watcher_b = gossip_b.live_nodes_watcher();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if watcher_b
+                    .borrow()
+                    .keys()
+                    .any(|id| id.node_id.as_ref() == "node-a")
+                {
+                    break;
+                }
+                let _ = watcher_b.changed().await;
+            }
+        })
+        .await
+        .expect("node-b did not discover node-a");
+
+        let digest = (0..1000)
+            .map(|n| format!("sha256:full-layer-{n}"))
+            .find(|d| gossip_b.rank_peers(d)[0].node_id == "node-a")
+            .expect("should find a digest owned by node-a");
+
+        let slab = crate::chain_cache::pmem::SLAB_SIZE_BYTES;
+        let pool_a = Arc::new(PmemPool::create(dir_a.path.join("pool.img"), slab).unwrap());
+        let payload = vec![0x42u8; 4096];
+        pool_a
+            .insert_chain_from_reader(
+                &digest,
+                &mut io::Cursor::new(&payload),
+                payload.len() as u64,
+            )
+            .unwrap();
+
+        // Fill pool_b's single slab and pin it with an active lease.
+        let pool_b = Arc::new(PmemPool::create(dir_b.path.join("pool.img"), slab).unwrap());
+        pool_b
+            .insert_chain_from_reader(
+                "sha256:pinned",
+                &mut io::Cursor::new(&payload),
+                payload.len() as u64,
+            )
+            .unwrap();
+        let _pin = pool_b.acquire_lease("vm-pin", "sha256:pinned").unwrap();
+
+        let upstream_a = Arc::new(UpstreamFetcher::new(&dir_a.path));
+        let upstream_b = Arc::new(UpstreamFetcher::new(&dir_b.path));
+        let server_a = tokio::spawn(async move {
+            GrpcPeerServer::new(pool_a, upstream_a)
+                .serve(listener_a)
+                .await
+                .unwrap();
+        });
+
+        let fetcher_b = PeerFetcher::new(
+            Arc::clone(&pool_b),
+            crate::chain_cache::daemon::cache::LruCache::default(),
+            upstream_b,
+            gossip_b,
+            GrpcPeerTransport,
+        );
+
+        let err = fetcher_b
+            .fetch(&OciLayerSource {
+                image_ref: "docker.io/library/ubuntu:24.04".into(),
+                layer_digest: digest,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PoolExhausted { .. }));
+
+        server_a.abort();
         let _ = gossip_a.shutdown().await;
     }
 }

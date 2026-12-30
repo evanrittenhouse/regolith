@@ -675,7 +675,10 @@ mod tests {
             foundations::telemetry::metrics::TimeHistogram::new(std::iter::empty())
         }
 
-        async fn fetch(&self, _source: &OciLayerSource) -> Result<Option<PathBuf>, Error> {
+        async fn fetch(
+            &self,
+            _source: &OciLayerSource,
+        ) -> Result<Option<crate::chain_cache::daemon::FetchedLayer>, Error> {
             Ok(None)
         }
     }

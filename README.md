@@ -39,15 +39,67 @@ This ensures that we fault the files under `/usr` and `/lib` into the page cache
 
 **NOTE**: p90 pull time is higher for `regolith` across all VMs. This is because the 18th and 19th tasks took 235 and 133 seconds respectively. Without those two, p90 pull time was 26.35 seconds.
 
-## Settings
+## Settings and Usage 
 
-`regolith` provides some knobs which you can use to optimizk your use case further.
+### `erofs-host-daemon`
 
+```text
+--config <PATH>
+    Path to a YAML DaemonSettings file. Configures `mkfserofs-image-method`
+    (`TarStream`, `OciStream`, or `Lazy` with `node_id`, `cluster_id`,
+    `listen_addr`, `peer_addr`, `seed_nodes`, and `transport: Grpc`) and
+    `telemetry` (logging and `/metrics` server).
+
+--pool <PATH>
+    Path to the sparse virtio-pmem backing file.
+    [default: /var/lib/erofs-layer-share/pool.img]
+
+--pool-size-mib <MIB>
+    Total size of the backing pool file in MiB (must be a multiple of 2 MiB).
+    [default: 1024]
+
+--work-dir <PATH>
+    Scratch directory for transient OCI blob downloads and mkfs.erofs builds.
+    [default: /var/lib/erofs-layer-share/work]
+
+--pmem-id <ID>
+    virtio-pmem device ID registered with Firecracker.
+    [default: layers]
+
+--vsock-port <PORT>
+    Host-side vsock port for guest snapshotter control-plane connections.
+    [default: 5252]
+
+--admin-socket <PATH>
+    Unix domain socket for the host Admin gRPC service (AttachVm / ReleaseVm).
+    [default: /run/erofs-layer-share/admin.sock]
+
+--vm <ID:API_SOCKET:VSOCK_UDS>
+    Attach a Firecracker microVM at startup (repeatable).
+
+--no-second-touch
+    Use plain LRU eviction instead of Second-Touch LRU.
 ```
---oci: This pulls the OCI image directly, rather than pulling as `.tar` first. This requires erofs-utils v1.91.1+.
 
-- TODO
---skip-intermediate-copy: This keeps the pulled layer in memory directly, skipping a write to an intermediate file. Only takes effect if `--oci` is not set. These layers can be quite large, so this is better suited for initial pulls rather than pulling while containers are running.
+### `erofs-snapshotter`
+
+```text
+--socket <PATH>
+    Unix domain socket served to containerd as a remote snapshotter.
+    [default: /run/erofs-layer-share/snapshotter.sock]
+
+--root <PATH>
+    Guest root directory for lowerdir mounts and active overlay snapshots.
+
+--pmem <PATH>
+    Guest block device path for the shared virtio-pmem pool (e.g. /dev/pmem0).
+
+--vsock-port <PORT>
+    Host vsock port to connect to for control-plane RPCs.
+    [default: 5252]
+
+--control-socket <PATH>
+    Connect to the host control plane over a Unix socket instead of vsock.
 ```
 
 ## Limitations

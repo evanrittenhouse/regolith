@@ -1,20 +1,43 @@
+//! gRPC servers for peer-to-peer caching and per-VM control plane logic.
+
+use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
+use futures::Stream;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream};
+use tonic::metadata::MetadataValue;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
+use super::fetcher::{ChainFetcher, FetchedLayer, UpstreamFetcher};
 use super::{CachePolicy, HostDaemon, SecondTouchLru};
-use crate::chain_cache::ChainFetcher;
+use crate::chain_cache::pmem::PmemPool;
 use crate::error::Error;
 use crate::snapshotter::proto::pb::control_plane_server::{ControlPlane, ControlPlaneServer};
 use crate::snapshotter::proto::{
-    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ReleaseChainLeaseRequest,
-    ReleaseChainLeaseResponse,
+    AcquireChainLeaseRequest, AcquireChainLeaseResponse, ChainLease, OciLayerSource,
+    ReleaseChainLeaseRequest, ReleaseChainLeaseResponse,
 };
+
+pub mod peer_pb {
+    tonic::include_proto!("erofs.peer.v1");
+}
+
+pub use peer_pb::peer_cache_client::PeerCacheClient;
+pub use peer_pb::peer_cache_server::{PeerCache, PeerCacheServer};
+pub use peer_pb::{FetchLayerRequest, LayerChunk};
+
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 8;
+const PEER_LEASE_VM_ID: &str = "__peer__";
+pub(crate) const LAYER_SIZE_HEADER: &str = "x-layer-size-bytes";
 
 /// Socket wrapper around the core daemon. Each VM has its own host-side UDS, so the struct must be
 /// per-VM.
@@ -101,6 +124,216 @@ impl<F: ChainFetcher, C: CachePolicy> ControlPlane for VmControlService<F, C> {
 
         Ok(Response::new(resp))
     }
+}
+
+/// gRPC server that serves locally cached (or coalesced upstream-fetched) EROFS layers to peers
+/// directly from [`PmemPool`].
+pub struct GrpcPeerServer {
+    pool: Arc<PmemPool>,
+    upstream: Arc<UpstreamFetcher>,
+}
+
+impl GrpcPeerServer {
+    pub fn new(pool: Arc<PmemPool>, upstream: Arc<UpstreamFetcher>) -> Self {
+        Self { pool, upstream }
+    }
+
+    pub async fn serve(self, listener: TcpListener) -> Result<(), Error> {
+        Server::builder()
+            .add_service(PeerCacheServer::new(self))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn serve_with_shutdown<S>(
+        self,
+        listener: TcpListener,
+        shutdown: S,
+    ) -> Result<(), Error>
+    where
+        S: Future<Output = ()> + Send,
+    {
+        Server::builder()
+            .add_service(PeerCacheServer::new(self))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+            .await?;
+
+        Ok(())
+    }
+}
+
+type LayerChunkStream = Pin<Box<dyn Stream<Item = Result<LayerChunk, Status>> + Send + 'static>>;
+
+#[tonic::async_trait]
+impl PeerCache for GrpcPeerServer {
+    type FetchLayerStream = LayerChunkStream;
+
+    async fn fetch_layer(
+        &self,
+        request: Request<FetchLayerRequest>,
+    ) -> Result<Response<Self::FetchLayerStream>, Status> {
+        let req = request.into_inner();
+        if req.image_ref.is_empty() || req.layer_digest.is_empty() {
+            return Err(Status::invalid_argument(
+                "image_ref and layer_digest must not be empty",
+            ));
+        }
+
+        let source = OciLayerSource {
+            image_ref: req.image_ref,
+            layer_digest: req.layer_digest,
+        };
+
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+
+        if let Some(lease) = self
+            .pool
+            .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
+        {
+            let size_bytes = lease.size_bytes;
+            let pool = Arc::clone(&self.pool);
+            tokio::spawn(async move {
+                if let Err(err) = stream_lease(pool, lease, &tx).await {
+                    let _ = tx.send(Err(Status::internal(err.to_string()))).await;
+                }
+            });
+
+            return Ok(response_with_size(rx, size_bytes));
+        }
+
+        // Since the layer isn't already in the cache, fetch from upstream.
+        let fetched = self
+            .upstream
+            .fetch(&source)
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("layer {} not found", source.layer_digest)))?;
+
+        let FetchedLayer::File(erofs_path) = fetched else {
+            return Err(Status::internal(
+                "upstream fetcher returned InPool without pool entry",
+            ));
+        };
+
+        // Try to insert the newly-fetched layer into the cache.
+        if self
+            .pool
+            .insert_chain_file(&source.layer_digest, &erofs_path)
+            .is_ok()
+            && let Some(lease) = self
+                .pool
+                .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
+        {
+            let _ = fs::remove_file(&erofs_path);
+            let size_bytes = lease.size_bytes;
+            let pool = Arc::clone(&self.pool);
+            tokio::spawn(async move {
+                if let Err(err) = stream_lease(pool, lease, &tx).await {
+                    let _ = tx.send(Err(Status::internal(err.to_string()))).await;
+                }
+            });
+
+            return Ok(response_with_size(rx, size_bytes));
+        }
+
+        let size_bytes = fs::metadata(&erofs_path)
+            .map_err(|err| Status::internal(err.to_string()))?
+            .len();
+
+        tokio::spawn(async move {
+            // Stream the file to the requester, even if we can't cache it.
+            if let Err(err) = stream_file(&erofs_path, &tx).await {
+                let _ = tx.send(Err(Status::internal(err.to_string()))).await;
+            }
+            let _ = fs::remove_file(&erofs_path);
+        });
+
+        Ok(response_with_size(rx, size_bytes))
+    }
+}
+
+fn response_with_size(
+    rx: mpsc::Receiver<Result<LayerChunk, Status>>,
+    size_bytes: u64,
+) -> Response<LayerChunkStream> {
+    let mut response = Response::new(Box::pin(ReceiverStream::new(rx)) as LayerChunkStream);
+    response
+        .metadata_mut()
+        .insert(LAYER_SIZE_HEADER, MetadataValue::from(size_bytes));
+
+    response
+}
+
+struct PeerLeaseGuard {
+    pool: Arc<PmemPool>,
+    lease_id: String,
+}
+
+impl Drop for PeerLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.pool.release_lease(PEER_LEASE_VM_ID, &self.lease_id);
+    }
+}
+
+async fn stream_lease(
+    pool: Arc<PmemPool>,
+    lease: ChainLease,
+    tx: &mpsc::Sender<Result<LayerChunk, Status>>,
+) -> Result<(), io::Error> {
+    let _guard = PeerLeaseGuard {
+        pool: Arc::clone(&pool),
+        lease_id: lease.lease_id.clone(),
+    };
+
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut offset = 0u64;
+
+    while offset < lease.size_bytes {
+        let n = pool.read_lease_at(&lease, offset, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        if tx
+            .send(Ok(LayerChunk {
+                data: buf[..n].to_vec(),
+            }))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+async fn stream_file(
+    path: &PathBuf,
+    tx: &mpsc::Sender<Result<LayerChunk, Status>>,
+) -> Result<(), io::Error> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if tx
+            .send(Ok(LayerChunk {
+                data: buf[..n].to_vec(),
+            }))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
+pub mod peer;
 pub mod upstream;
 
+pub use peer::{GrpcPeerTransport, PeerFetcher, PeerTransport};
 pub use upstream::UpstreamFetcher;
 
 use std::collections::HashMap;

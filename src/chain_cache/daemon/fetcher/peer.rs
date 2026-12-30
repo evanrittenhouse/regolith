@@ -1,56 +1,22 @@
 use std::collections::HashMap;
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use foundations::telemetry::log;
 use foundations::telemetry::metrics::{HistogramBuilder, TimeHistogram, metrics};
-use futures::Stream;
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::metadata::MetadataValue;
-use tonic::transport::Server;
-use tonic::{Request, Response, Status};
 
-use super::cache::{CachePolicy, SecondTouchLru};
-use super::cache_metrics;
-use super::fetcher::{
+use super::{
     ChainFetcher, CoalescedFetchesMap, FetchedLayer, UpstreamFetcher, coalesce_fetch, fetch_metrics,
 };
-use super::gossip::PeerGossip;
+use crate::chain_cache::daemon::cache::{CachePolicy, SecondTouchLru};
+use crate::chain_cache::daemon::cache_metrics;
+use crate::chain_cache::daemon::gossip::PeerGossip;
+use crate::chain_cache::daemon::server::{FetchLayerRequest, LAYER_SIZE_HEADER, PeerCacheClient};
 use crate::chain_cache::pmem::{InsertReservation, PmemPool};
 use crate::error::Error;
-use crate::snapshotter::proto::{ChainLease, OciLayerSource};
-
-pub mod pb {
-    tonic::include_proto!("erofs.peer.v1");
-}
-
-pub use pb::peer_cache_client::PeerCacheClient;
-pub use pb::peer_cache_server::{PeerCache, PeerCacheServer};
-pub use pb::{FetchLayerRequest, LayerChunk};
-
-const STREAM_CHUNK_BYTES: usize = 256 * 1024;
-const STREAM_CHANNEL_CAPACITY: usize = 8;
-const PEER_LEASE_VM_ID: &str = "__peer__";
-const LAYER_SIZE_HEADER: &str = "x-layer-size-bytes";
-
-#[metrics]
-pub mod peer_metrics {
-    /// Peer-to-peer layer transfer latency in seconds.
-    #[ctor = HistogramBuilder {
-        buckets: &[
-            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-        ],
-    }]
-    pub fn peer_transfer_duration_seconds(transport: &'static str) -> TimeHistogram;
-}
+use crate::snapshotter::proto::OciLayerSource;
 
 /// Transport abstraction for fetching a pre-built EROFS layer image from a peer daemon. Currently,
 /// only gRPC is supported, but there are plans for RDMA as well.
@@ -243,223 +209,31 @@ fn begin_insert_with_eviction<C: CachePolicy>(
     }
 }
 
-/// gRPC server that serves locally cached (or coalesced upstream-fetched) EROFS layers to peers
-/// directly from [`PmemPool`].
-pub struct GrpcPeerServer {
-    pool: Arc<PmemPool>,
-    upstream: Arc<UpstreamFetcher>,
-}
-
-impl GrpcPeerServer {
-    pub fn new(pool: Arc<PmemPool>, upstream: Arc<UpstreamFetcher>) -> Self {
-        Self { pool, upstream }
-    }
-
-    pub async fn serve(self, listener: TcpListener) -> Result<(), Error> {
-        Server::builder()
-            .add_service(PeerCacheServer::new(self))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await?;
-
-        Ok(())
-    }
-
-    pub async fn serve_with_shutdown<S>(
-        self,
-        listener: TcpListener,
-        shutdown: S,
-    ) -> Result<(), Error>
-    where
-        S: Future<Output = ()> + Send,
-    {
-        Server::builder()
-            .add_service(PeerCacheServer::new(self))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-            .await?;
-
-        Ok(())
-    }
-}
-
-type LayerChunkStream = Pin<Box<dyn Stream<Item = Result<LayerChunk, Status>> + Send + 'static>>;
-
-#[tonic::async_trait]
-impl PeerCache for GrpcPeerServer {
-    type FetchLayerStream = LayerChunkStream;
-
-    async fn fetch_layer(
-        &self,
-        request: Request<FetchLayerRequest>,
-    ) -> Result<Response<Self::FetchLayerStream>, Status> {
-        let req = request.into_inner();
-        if req.image_ref.is_empty() || req.layer_digest.is_empty() {
-            return Err(Status::invalid_argument(
-                "image_ref and layer_digest must not be empty",
-            ));
-        }
-
-        let source = OciLayerSource {
-            image_ref: req.image_ref,
-            layer_digest: req.layer_digest,
-        };
-
-        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-
-        if let Some(lease) = self
-            .pool
-            .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
-        {
-            let size_bytes = lease.size_bytes;
-            let pool = Arc::clone(&self.pool);
-            tokio::spawn(async move {
-                if let Err(err) = stream_lease(pool, lease, &tx).await {
-                    let _ = tx.send(Err(Status::internal(err.to_string()))).await;
-                }
-            });
-
-            return Ok(response_with_size(rx, size_bytes));
-        }
-
-        // Since the layer isn't already in the cache, fetch from upstream.
-        let fetched = self
-            .upstream
-            .fetch(&source)
-            .await
-            .map_err(|err| Status::internal(err.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("layer {} not found", source.layer_digest)))?;
-
-        let FetchedLayer::File(erofs_path) = fetched else {
-            return Err(Status::internal(
-                "upstream fetcher returned InPool without pool entry",
-            ));
-        };
-
-        // Try to insert the newly-fetched layer into the cache.
-        if self
-            .pool
-            .insert_chain_file(&source.layer_digest, &erofs_path)
-            .is_ok()
-            && let Some(lease) = self
-                .pool
-                .acquire_lease(PEER_LEASE_VM_ID, &source.layer_digest)
-        {
-            let _ = fs::remove_file(&erofs_path);
-            let size_bytes = lease.size_bytes;
-            let pool = Arc::clone(&self.pool);
-            tokio::spawn(async move {
-                if let Err(err) = stream_lease(pool, lease, &tx).await {
-                    let _ = tx.send(Err(Status::internal(err.to_string()))).await;
-                }
-            });
-
-            return Ok(response_with_size(rx, size_bytes));
-        }
-
-        let size_bytes = fs::metadata(&erofs_path)
-            .map_err(|err| Status::internal(err.to_string()))?
-            .len();
-
-        tokio::spawn(async move {
-            // Stream the file to the requester, even if we can't cache it.
-            if let Err(err) = stream_file(&erofs_path, &tx).await {
-                let _ = tx.send(Err(Status::internal(err.to_string()))).await;
-            }
-            let _ = fs::remove_file(&erofs_path);
-        });
-
-        Ok(response_with_size(rx, size_bytes))
-    }
-}
-
-fn response_with_size(
-    rx: mpsc::Receiver<Result<LayerChunk, Status>>,
-    size_bytes: u64,
-) -> Response<LayerChunkStream> {
-    let mut response = Response::new(Box::pin(ReceiverStream::new(rx)) as LayerChunkStream);
-    response
-        .metadata_mut()
-        .insert(LAYER_SIZE_HEADER, MetadataValue::from(size_bytes));
-
-    response
-}
-
-struct PeerLeaseGuard {
-    pool: Arc<PmemPool>,
-    lease_id: String,
-}
-
-impl Drop for PeerLeaseGuard {
-    fn drop(&mut self) {
-        let _ = self.pool.release_lease(PEER_LEASE_VM_ID, &self.lease_id);
-    }
-}
-
-async fn stream_lease(
-    pool: Arc<PmemPool>,
-    lease: ChainLease,
-    tx: &mpsc::Sender<Result<LayerChunk, Status>>,
-) -> Result<(), io::Error> {
-    let _guard = PeerLeaseGuard {
-        pool: Arc::clone(&pool),
-        lease_id: lease.lease_id.clone(),
-    };
-
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    let mut offset = 0u64;
-
-    while offset < lease.size_bytes {
-        let n = pool.read_lease_at(&lease, offset, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        offset += n as u64;
-        if tx
-            .send(Ok(LayerChunk {
-                data: buf[..n].to_vec(),
-            }))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-async fn stream_file(
-    path: &PathBuf,
-    tx: &mpsc::Sender<Result<LayerChunk, Status>>,
-) -> Result<(), io::Error> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        if tx
-            .send(Ok(LayerChunk {
-                data: buf[..n].to_vec(),
-            }))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-
-    Ok(())
+#[metrics]
+pub mod peer_metrics {
+    /// Peer-to-peer layer transfer latency in seconds.
+    #[ctor = HistogramBuilder {
+        buckets: &[
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+        ],
+    }]
+    pub fn peer_transfer_duration_seconds(transport: &'static str) -> TimeHistogram;
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::net::UdpSocket;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::chain_cache::daemon::cache::LruCache;
+    use crate::chain_cache::daemon::server::GrpcPeerServer;
     use crate::chain_cache::daemon::settings::{GossipSettings, PeerTransportMethod};
+    use crate::chain_cache::pmem::SLAB_SIZE_BYTES;
 
     struct TempDir {
         path: PathBuf,
@@ -558,13 +332,8 @@ mod tests {
 
         // Pre-populate a multi-chunk (> 256 KiB) EROFS payload in owner node-a's PmemPool.
         let payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
-        let pool_a = Arc::new(
-            PmemPool::create(
-                dir_a.path.join("pool.img"),
-                2 * crate::chain_cache::pmem::SLAB_SIZE_BYTES,
-            )
-            .unwrap(),
-        );
+        let pool_a =
+            Arc::new(PmemPool::create(dir_a.path.join("pool.img"), 2 * SLAB_SIZE_BYTES).unwrap());
         pool_a
             .insert_chain_from_reader(
                 &digest,
@@ -572,19 +341,14 @@ mod tests {
                 payload.len() as u64,
             )
             .unwrap();
-        let pool_b = Arc::new(
-            PmemPool::create(
-                dir_b.path.join("pool.img"),
-                2 * crate::chain_cache::pmem::SLAB_SIZE_BYTES,
-            )
-            .unwrap(),
-        );
+        let pool_b =
+            Arc::new(PmemPool::create(dir_b.path.join("pool.img"), 2 * SLAB_SIZE_BYTES).unwrap());
 
         let upstream_a = Arc::new(UpstreamFetcher::new(&dir_a.path));
         let upstream_b = Arc::new(UpstreamFetcher::new(&dir_b.path));
         let fetcher_b = Arc::new(PeerFetcher::new(
             Arc::clone(&pool_b),
-            crate::chain_cache::daemon::cache::LruCache::default(),
+            LruCache::default(),
             Arc::clone(&upstream_b),
             gossip_b,
             GrpcPeerTransport,
@@ -699,8 +463,7 @@ mod tests {
             .find(|d| gossip_b.rank_peers(d)[0].node_id == "node-a")
             .expect("should find a digest owned by node-a");
 
-        let slab = crate::chain_cache::pmem::SLAB_SIZE_BYTES;
-        let pool_a = Arc::new(PmemPool::create(dir_a.path.join("pool.img"), slab).unwrap());
+        let pool_a = Arc::new(PmemPool::create(dir_a.path.join("pool.img"), SLAB_SIZE_BYTES).unwrap());
         let payload = vec![0x42u8; 4096];
         pool_a
             .insert_chain_from_reader(
@@ -711,7 +474,7 @@ mod tests {
             .unwrap();
 
         // Fill pool_b's single slab and pin it with an active lease.
-        let pool_b = Arc::new(PmemPool::create(dir_b.path.join("pool.img"), slab).unwrap());
+        let pool_b = Arc::new(PmemPool::create(dir_b.path.join("pool.img"), SLAB_SIZE_BYTES).unwrap());
         pool_b
             .insert_chain_from_reader(
                 "sha256:pinned",
@@ -732,7 +495,7 @@ mod tests {
 
         let fetcher_b = PeerFetcher::new(
             Arc::clone(&pool_b),
-            crate::chain_cache::daemon::cache::LruCache::default(),
+            LruCache::default(),
             upstream_b,
             gossip_b,
             GrpcPeerTransport,
